@@ -1,0 +1,25 @@
+services:
+  ocr-hub:
+    image: ghcr.io/yellowdking/ocr-hub:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ocr-hub
+    ports:
+      - "18620:18620"
+    environment:
+      OCR_HOST: "0.0.0.0"
+      OCR_PORT: "18620"
+      OCR_DEFAULT_MODEL: "fast"
+      OCR_PRELOAD_DEFAULT: "false"
+      OCR_IDLE_UNLOAD_SECONDS: "300"
+      OCR_MAX_CONCURRENCY: "2"
+      OCR_MAX_QUEUE: "16"
+      OCR_MAX_UPLOAD_MB: "15"
+      # OCR_API_KEY: "your-secret-key"
+    volumes:
+      - ocr-models:/opt/ocr-hub/models
+    restart: unless-stopped
+
+volumes:
+  ocr-models:

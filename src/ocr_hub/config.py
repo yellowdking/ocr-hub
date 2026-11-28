@@ -1,0 +1,34 @@
+"""Configuration settings for OCR Hub."""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+ModelTier = Literal["fast", "accurate"]
+
+
+class Settings(BaseSettings):
+    """Runtime settings loaded from OCR_* environment variables."""
+
+    model_config = SettingsConfigDict(env_prefix="OCR_", extra="ignore")
+
+    host: str = "0.0.0.0"
+    port: int = 18620
+    api_key: str = ""
+    default_model: ModelTier = "fast"
+    preload_default: bool = False
+    idle_unload_seconds: int = 300
+    max_concurrency: int = 2
+    max_queue: int = 16
+    max_upload_mb: int = 15
+    max_image_side: int = 4096
+    max_pdf_pages: int = 20
+    intra_threads: int = 0
+    model_dir: str = ""
+
+
+def get_settings() -> Settings:
+    """Return current application settings."""
+    return Settings()

@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      UV_PYTHON: "3.12"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install CJK fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk fontconfig
+          fc-cache -fv
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync dependencies
+        run: uv sync --extra dev
+
+      - name: Lint with ruff
+        run: uv run ruff check src tests
+
+      - name: Run pytest
+        run: uv run pytest -v
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: |
+          docker build -t ocr-hub:ci .
+          docker image ls ocr-hub:ci
+
+      - name: Run container and verify OCR endpoint
+        run: |
+          set -euo pipefail
+          docker run -d --name ocr-hub-test -p 18620:18620 ocr-hub:ci
+
+          ready=0
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18620/v1/health >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "$ready" -ne 1 ]; then
+            echo "Container failed health check:"
+            docker logs ocr-hub-test
+            exit 1
+          fi
+
+          curl -fsS http://127.0.0.1:18620/v1/health
+          echo ""
+
+          docker exec ocr-hub-test python -c "
+          from PIL import Image, ImageDraw, ImageFont
+          img = Image.new('RGB', (600, 160), 'white')
+          draw = ImageDraw.Draw(img)
+          font = ImageFont.load_default(size=40)
+          draw.text((40, 55), 'OCR Hub Test 2026', fill='black', font=font)
+          img.save('/tmp/smoke.png', format='PNG')
+          "
+          docker cp ocr-hub-test:/tmp/smoke.png /tmp/smoke.png
+
+          http_code=$(curl -sS -o /tmp/ocr_out.txt -w "%{http_code}" \
+            -F "file=@/tmp/smoke.png" \
+            "http://127.0.0.1:18620/v1/ocr?format=text")
+          echo "POST /v1/ocr?format=text -> HTTP ${http_code}"
+          echo "Recognized text: $(cat /tmp/ocr_out.txt)"
+
+          if [ "${http_code}" != "200" ]; then
+            docker logs ocr-hub-test
+            exit 1
+          fi
+          grep -qi "OCR" /tmp/ocr_out.txt
+
+      - name: Cleanup container
+        if: always()
+        run: docker rm -f ocr-hub-test || true
