@@ -239,6 +239,28 @@ class AuthRateLimiter:
             if state is not None and state.banned_until <= now:
                 self._entries.pop(key, None)
 
+    def purge_expired(self) -> int:
+        """Evict expired failure windows and expired IP bans to bound memory."""
+        if self._disabled():
+            return 0
+        now = time.monotonic()
+        cutoff = now - self._window_seconds
+        removed = 0
+        with self._lock:
+            stale_keys: list[str] = []
+            for key, state in self._entries.items():
+                if state.banned_until > now:
+                    continue
+                state.banned_until = 0.0
+                while state.failures and state.failures[0] <= cutoff:
+                    state.failures.popleft()
+                if not state.failures:
+                    stale_keys.append(key)
+            for key in stale_keys:
+                self._entries.pop(key, None)
+                removed += 1
+        return removed
+
 
 class ReplayCache:
     """Thread-safe bounded TTL cache for HMAC request nonces."""
@@ -275,6 +297,26 @@ class ReplayCache:
 
             self._entries[nonce_key] = now + self._ttl_seconds
             return True
+
+    def purge_expired(self) -> int:
+        """Evict all expired nonces from the replay cache."""
+        if self._ttl_seconds <= 0:
+            return 0
+        now = time.monotonic()
+        removed = 0
+        with self._lock:
+            while self._entries:
+                _, oldest_exp = next(iter(self._entries.items()))
+                if oldest_exp <= now:
+                    self._entries.popitem(last=False)
+                    removed += 1
+                else:
+                    break
+        return removed
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
 
 
 def compute_hmac_signature(

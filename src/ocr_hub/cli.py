@@ -109,9 +109,13 @@ def _build_auth_headers(
 
 def _extract_http_error_detail(exc: urllib.error.HTTPError) -> str:
     detail = exc.reason
-    with contextlib.suppress(ValueError, UnicodeDecodeError, OSError):
-        err_body = json.loads(exc.read().decode("utf-8"))
-        detail = err_body.get("detail", detail)
+    try:
+        with contextlib.suppress(ValueError, UnicodeDecodeError, OSError):
+            err_body = json.loads(exc.read().decode("utf-8"))
+            detail = err_body.get("detail", detail)
+    finally:
+        with contextlib.suppress(Exception):
+            exc.close()
     return str(detail)
 
 
@@ -139,8 +143,11 @@ def _try_remote_ocr(
             if resp.status != 200:
                 return None
     except urllib.error.HTTPError as exc:
-        if explicit_auth and exc.code in (401, 403, 429):
+        code = exc.code
+        if explicit_auth and code in (401, 403, 429):
             raise RuntimeError(_extract_http_error_detail(exc)) from exc
+        with contextlib.suppress(Exception):
+            exc.close()
         return None
     except (urllib.error.URLError, TimeoutError, OSError):
         return None
@@ -165,6 +172,8 @@ def _try_remote_ocr(
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         if exc.code == 401 and not explicit_auth:
+            with contextlib.suppress(Exception):
+                exc.close()
             return None
         raise RuntimeError(_extract_http_error_detail(exc)) from exc
     except (urllib.error.URLError, TimeoutError, OSError):

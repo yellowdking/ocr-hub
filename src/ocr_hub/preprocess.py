@@ -79,14 +79,39 @@ class PreparedImage:
 
 
 def _composite_to_rgb(img: Image.Image) -> Image.Image:
-    """Composite transparent images onto a white RGB background."""
-    has_alpha = img.mode in ("RGBA", "LA", "PA", "RGBa", "La") or (
-        img.mode == "P" and "transparency" in img.info
+    """Composite transparent images onto white RGB, auto-inverting pure light-ink-on-transparent sketches."""
+    has_alpha = (
+        img.mode in ("RGBA", "LA", "PA", "RGBa", "La")
+        or "transparency" in img.info
     )
     if has_alpha:
         rgba = img.convert("RGBA")
+        arr = np.asarray(rgba, dtype=np.uint8)
+        alpha = arr[:, :, 3]
+        opaque_mask = alpha >= 32
+        total_px = alpha.size
+        opaque_px = int(np.count_nonzero(opaque_mask))
+
+        # Detect light/white strokes drawn on a transparent dark-mode canvas
+        if total_px > 0 and 0 < opaque_px < int(total_px * 0.85):
+            fg_rgb = arr[:, :, :3][opaque_mask].astype(np.float32)
+            lum = 0.299 * fg_rgb[:, 0] + 0.587 * fg_rgb[:, 1] + 0.114 * fg_rgb[:, 2]
+            if float(np.mean(lum)) > 215.0 and float(np.percentile(lum, 10)) > 190.0:
+                black_bg = Image.new("RGBA", rgba.size, (0, 0, 0, 255))
+                on_black = Image.alpha_composite(black_bg, rgba).convert("RGB")
+                return ImageOps.invert(on_black)
+
         white_bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
         return Image.alpha_composite(white_bg, rgba).convert("RGB")
+
+    if img.mode in ("I", "I;16", "I;16L", "I;16B", "F"):
+        arr_f = np.asarray(img, dtype=np.float32)
+        max_v = float(np.max(arr_f)) if arr_f.size else 0.0
+        if max_v > 255.0:
+            arr_f = arr_f * (255.0 / max_v)
+        arr_u8 = np.clip(arr_f, 0.0, 255.0).astype(np.uint8)
+        return Image.fromarray(arr_u8, mode="L").convert("RGB")
+
     if img.mode != "RGB":
         return img.convert("RGB")
     return img

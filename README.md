@@ -1,6 +1,6 @@
 # ocr-hub
 
-轻量级独立中英文 OCR 服务，供多个本地或内网应用通过统一 HTTP 接口调用，共享单份模型与预处理流水线。
+轻量级独立中英文 OCR 服务，供桌面端、浏览器插件与自动化工作流通过统一 HTTP 接口或 OpenAI Vision 协议调用，共享单份模型与自适应预处理流水线。
 
 ## 快速启动
 
@@ -26,7 +26,7 @@ docker run -d \
 docker exec ocr-hub ocr-hub key
 ```
 
-默认仅监听宿主机回环地址 `127.0.0.1:18620`，并强制启用密钥认证与关闭 Web 界面及接口文档；如需本地浏览器调试，可显式设置 `-e OCR_WEB_UI=true` 后访问 `http://127.0.0.1:18620/`。
+默认仅监听宿主机回环地址 `127.0.0.1:18620`，强制启用密钥认证并关闭 Web 界面与接口文档；本地调试可显式设置 `-e OCR_WEB_UI=true` 后访问 `http://127.0.0.1:18620/`。
 
 ### 本地命令行（uv）
 
@@ -45,207 +45,155 @@ uv run ocr-hub run ./sample.png
 uv run ocr-hub run ./sample.png --sign
 ```
 
-## 安全与服务器部署建议
+## 鉴权模式与安全部署
 
-1. **默认绑定回环地址**：云服务器部署时保持 `127.0.0.1:18620:18620`，同机容器通过 Docker 内部网络或宿主机回环访问，避免将 `18620` 直接暴露到公网。
-2. **跨机调用走反向代理或防火墙白名单**：如需外部应用远程调用，请通过 Nginx / Caddy 挂载 HTTPS 反向代理，或配置云安全组 / 防火墙与 `OCR_ALLOWED_IPS`（如 `10.0.0.0/8,203.0.113.10`）。
-3. **防重放请求签名**：公网或不可信网络调用可开启 `OCR_REQUIRE_SIGNATURE=true`，强制校验时间戳、随机串与请求体签名，避免明文传递密钥。
+所有 `/v1/*` 业务接口支持两种鉴权级别（由环境变量 `OCR_REQUIRE_SIGNATURE` 控制）：
 
-## 多语言接入示例
+1. **标准密钥模式（`OCR_REQUIRE_SIGNATURE=false`，默认）**
+   - 适合本机回环（`127.0.0.1`）、局域网或已挂载 HTTPS 的反向代理环境。
+   - 客户端可通过 `Authorization: Bearer <key>`、`X-API-Key: <key>` **或** HMAC 签名请求头调用，可直接接入 Pot、Bob、Cherry Studio、NextChat、ShareX、Dify、n8n 等通用工具。
+2. **强制请求签名模式（`OCR_REQUIRE_SIGNATURE=true`，公网直连推荐）**
+   - 拒绝一切明文 `Bearer` / `X-API-Key` 请求，强制所有 `/v1/*` 接口校验 `X-OCR-Timestamp`、`X-OCR-Nonce`、`X-OCR-Signature`（含时间戳窗口与防重放缓存），密钥永不在网络中明文传输。
+   - `/health` 与 `/healthz` 存活探针始终免密返回 `{"status":"ok"}`，确保容器与监控健康检查正常运行。
 
-所有业务接口均支持 `X-API-Key: <key>` 或 `Authorization: Bearer <key>`。
+### HMAC-SHA256 签名规范
 
-### curl
+```text
+payload = "{timestamp}\n{nonce}\n{HTTP_METHOD}\n{path_with_query}\n{sha256_hex(raw_body)}"
+signature = hmac_sha256_hex(api_key, payload)
+```
+
+请求头：
+- `X-OCR-Timestamp`: 当前 Unix 秒级时间戳（默认允许 `±300s` 偏差）
+- `X-OCR-Nonce`: `8~128` 位随机字符串（防重放）
+- `X-OCR-Signature`: 小写十六进制签名值
+
+## 生态工具与多格式兼容接入
+
+### 1. `/v1/ocr` 多格式输入兼容
+
+`POST /v1/ocr` 同时支持以下 4 种请求体，无需修改客户端习惯：
+
+- **原始二进制流**：`Content-Type: image/png`、`image/jpeg`、`image/webp`、`image/bmp`、`image/gif`、`application/pdf`、`application/octet-stream`
+- **表单文件上传（`multipart/form-data`）**：自动识别 `file`、`image`、`img`、`upload`、`document` 字段（兼容 ShareX、GoldenDict、curl `-F`、浏览器表单）
+- **JSON 请求体（`application/json`）**：自动识别 `image`、`image_base64`、`file`、`data` 字段（支持纯 Base64 或 `data:image/...;base64,...`），可选 `"format": "text" | "json" | "markdown"`
+- **URL 编码表单（`application/x-www-form-urlencoded`）**：支持 `image=<base64>&format=text`（兼容 AutoHotkey、快捷指令等脚本工具）
+
+### 2. OpenAI Vision 兼容接口（Pot / Bob / Cherry Studio / NextChat / Dify / n8n）
+
+`ocr-hub` 原生提供 `GET /v1/models` 与 `POST /v1/chat/completions`（支持普通响应与 `stream: true` SSE 流式输出）：
+
+- **API 地址（Base URL）**：`http://127.0.0.1:18620/v1`
+- **API Key**：`ocr-hub key` 输出的密钥（需服务端 `OCR_REQUIRE_SIGNATURE=false`；若公网部署建议前置 HTTPS 反代或使用原生支持 HMAC 签名的客户端如 **润记 RunNote**）
+- **模型名称**：`fast`（默认快速模型）或 `accurate`（高精度模型；亦兼容传入任意自定义模型名自动映射）
 
 ```bash
-export OCR_KEY="your-secret-key"
-
-# 上传图片或 PDF，返回结构化 JSON
-curl -H "X-API-Key: ${OCR_KEY}" \
-  -F "file=@sample.png" \
-  http://127.0.0.1:18620/v1/ocr
-
-# 仅返回纯文本
-curl -H "Authorization: Bearer ${OCR_KEY}" \
-  -F "file=@sample.png" \
-  "http://127.0.0.1:18620/v1/ocr?format=text"
-
-# 直接发送二进制流 + 指定区域裁剪 (x,y,w,h)
-curl -H "X-API-Key: ${OCR_KEY}" \
-  -H "Content-Type: image/png" \
-  --data-binary "@sample.png" \
-  "http://127.0.0.1:18620/v1/ocr?roi=0,0,800,400&format=text"
+curl http://127.0.0.1:18620/v1/chat/completions \
+  -H "Authorization: Bearer ${OCR_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "fast",
+    "messages": [{
+      "role": "user",
+      "content": [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo..."}}
+      ]
+    }]
+  }'
 ```
 
-### Python（httpx / requests）
+### 3. ShareX 自定义上传器示例
 
-```python
-import httpx
-
-with open("sample.png", "rb") as f:
-    resp = httpx.post(
-        "http://127.0.0.1:18620/v1/ocr",
-        headers={"X-API-Key": "your-secret-key"},
-        files={"file": ("sample.png", f, "image/png")},
-        data={"model": "fast"},
-        timeout=30.0,
-    )
-resp.raise_for_status()
-print(resp.json()["text"])
+```json
+{
+  "Version": "16.1.0",
+  "Name": "ocr-hub",
+  "DestinationType": "ImageUploader",
+  "RequestMethod": "POST",
+  "RequestURL": "http://127.0.0.1:18620/v1/ocr?format=text",
+  "Headers": {
+    "X-API-Key": "your-secret-key"
+  },
+  "Body": "MultipartFormData",
+  "FileFormName": "image",
+  "URL": "{response}"
+}
 ```
 
-### Python 请求签名示例（开启 `OCR_REQUIRE_SIGNATURE=true` 时）
+### 4. Python 零依赖标准库签名调用示例（开启 `OCR_REQUIRE_SIGNATURE=true`）
 
 ```python
-import hashlib, hmac, secrets, time, httpx
+import hashlib, hmac, secrets, time, urllib.request
 
 secret = "your-secret-key"
 path = "/v1/ocr?format=text"
 body = open("sample.png", "rb").read()
 ts = str(int(time.time()))
-nonce = secrets.token_hex(16)
-body_sha256 = hashlib.sha256(body).hexdigest()
-canonical = f"{ts}\n{nonce}\nPOST\n{path}\n{body_sha256}".encode()
-sig = hmac.new(secret.encode(), canonical, hashlib.sha256).hexdigest()
+nonce = secrets.token_hex(12)
+payload = f"{ts}\n{nonce}\nPOST\n{path}\n{hashlib.sha256(body).hexdigest()}"
+sig = hmac.new(secret.encode(), payload.encode(), hashlib.sha256).hexdigest()
 
-resp = httpx.post(
+req = urllib.request.Request(
     f"http://127.0.0.1:18620{path}",
-    content=body,
+    data=body,
     headers={
         "Content-Type": "image/png",
         "X-OCR-Timestamp": ts,
         "X-OCR-Nonce": nonce,
         "X-OCR-Signature": sig,
     },
-    timeout=30.0,
+    method="POST",
 )
-resp.raise_for_status()
-print(resp.text)
+with urllib.request.urlopen(req, timeout=30) as resp:
+    print(resp.read().decode("utf-8"))
 ```
 
-### Node.js / JavaScript（fetch）
+### 5. curl / Node.js 快速调用
 
-```javascript
-import { readFile } from "node:fs/promises";
+```bash
+export OCR_KEY="your-secret-key"
 
-const bytes = await readFile("sample.png");
-const form = new FormData();
-form.append("file", new Blob([bytes], { type: "image/png" }), "sample.png");
+# 表单上传（file 或 image 字段均可）
+curl -H "X-API-Key: ${OCR_KEY}" -F "image=@sample.png" "http://127.0.0.1:18620/v1/ocr?format=text"
 
-const res = await fetch("http://127.0.0.1:18620/v1/ocr", {
-  method: "POST",
-  headers: { Authorization: "Bearer your-secret-key" },
-  body: form,
-});
-const data = await res.json();
-console.log(data.text);
-```
-
-### Go
-
-```go
-package main
-
-import (
-	"fmt"
-	"io"
-	"net/http"
-	"os"
-)
-
-func main() {
-	f, err := os.Open("sample.png")
-	if err != nil {
-		panic(err)
-	}
-	defer f.Close()
-
-	req, _ := http.NewRequest("POST", "http://127.0.0.1:18620/v1/ocr?format=text", f)
-	req.Header.Set("Content-Type", "image/png")
-	req.Header.Set("X-API-Key", "your-secret-key")
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		panic(err)
-	}
-	defer resp.Body.Close()
-
-	text, _ := io.ReadAll(resp.Body)
-	fmt.Println(string(text))
-}
-```
-
-### C#
-
-```csharp
-using System.Net.Http;
-using System.Net.Http.Headers;
-
-using var client = new HttpClient();
-client.DefaultRequestHeaders.Add("X-API-Key", "your-secret-key");
-await using var stream = File.OpenRead("sample.png");
-using var content = new StreamContent(stream);
-content.Headers.ContentType = new MediaTypeHeaderValue("image/png");
-
-var resp = await client.PostAsync("http://127.0.0.1:18620/v1/ocr?format=text", content);
-resp.EnsureSuccessStatusCode();
-Console.WriteLine(await resp.Content.ReadAsStringAsync());
+# 二进制直传 + 区域裁剪 (x,y,w,h)
+curl -H "X-API-Key: ${OCR_KEY}" -H "Content-Type: image/png" \
+  --data-binary "@sample.png" "http://127.0.0.1:18620/v1/ocr?roi=0,0,800,400&format=markdown"
 ```
 
 ## HTTP API 概览
 
 | 方法 | 路径 | 说明 |
 | :--- | :--- | :--- |
-| `GET` | `/` | Web 测试界面（默认关闭，需 `OCR_WEB_UI=true`） |
-| `GET` | `/v1/health` | 服务健康状态（本机回环免密，外部访问需鉴权） |
-| `GET` | `/v1/models` | 可用模型档位（`fast` / `accurate`）及加载状态 |
-| `POST` | `/v1/ocr` | 单文件识别（支持 `multipart/form-data`、`application/json` Base64、原始图片/PDF 二进制流） |
-| `POST` | `/v1/ocr/batch` | 批量识别（最多 16 项，单条失败不影响其余结果） |
+| `GET` | `/health`, `/healthz` | 容器与监控存活探针（免密返回 `{"status":"ok"}`） |
+| `GET` | `/v1/health` | 详细运行状态（本机回环免密，外部访问需鉴权） |
+| `GET` | `/v1/models` | OpenAI 兼容模型列表（`fast` / `accurate` 及加载状态） |
+| `POST` | `/v1/ocr` | 单文件识别（二进制流 / `multipart` / `JSON` / `urlencoded`，支持图片与 PDF） |
+| `POST` | `/v1/ocr/batch` | 批量识别（最多 16 项，单条失败隔离） |
+| `POST` | `/v1/chat/completions` | OpenAI Vision 兼容识图接口（支持 JSON 与 SSE 流式响应） |
+| `GET` | `/` | Web 调试界面（默认关闭，需 `OCR_WEB_UI=true`） |
 
 ### `/v1/ocr` 可选参数
 
 - `model`：`fast`（默认）或 `accurate`
 - `roi`：裁剪区域 `x,y,w,h`（返回坐标自动映射回原图）
 - `sort`：`true`（默认，按阅读顺序排列）或 `false`
-- `preprocess`：`true`（默认，透明底合成白底、尺寸适配与留白）或 `false`
+- `preprocess`：`true`（默认，EXIF 方向校正、透明底合成白底、深色画板浅色笔迹自动反相、尺寸适配与留白）或 `false`
 - `min_score`：置信度阈值，默认 `0.5`（`0.0` ~ `1.0`）
-- `format`：设为 `text`（或请求头 `Accept: text/plain`）时直接返回纯文本
-
-### JSON 响应示例
-
-```json
-{
-  "text": "中文测试 OCR Hub 2026\n第二行文本",
-  "lines": [
-    {
-      "text": "中文测试 OCR Hub 2026",
-      "score": 0.992,
-      "box": [[24.0, 18.0], [312.0, 18.0], [312.0, 52.0], [24.0, 52.0]],
-      "rect": [24, 18, 288, 34],
-      "page": 1
-    }
-  ],
-  "meta": {
-    "model": "fast",
-    "width": 800,
-    "height": 600,
-    "pages": 1,
-    "elapsed_ms": 84.3
-  }
-}
-```
+- `format`：`json`（默认）、`text`（纯文本）或 `markdown`（多页自动分隔）
 
 ## 环境变量配置
 
 | 变量名 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `OCR_HOST` | `127.0.0.1` | 监听地址（Docker 镜像内为 `0.0.0.0`，建议宿主机映射 `127.0.0.1:18620:18620`） |
+| `OCR_HOST` | `127.0.0.1` | 监听地址（Docker 镜像内为 `0.0.0.0`） |
 | `OCR_PORT` | `18620` | 监听端口 |
 | `OCR_API_KEY` | `""` | 访问密钥（留空且未开启匿名时自动生成并持久化 `.api_key`） |
 | `OCR_ALLOW_ANONYMOUS` | `false` | 是否允许无密钥匿名访问 |
-| `OCR_REQUIRE_SIGNATURE` | `false` | 是否强制要求时间戳与请求体签名认证 |
+| `OCR_REQUIRE_SIGNATURE` | `false` | 是否强制要求 HMAC 时间戳与请求体签名认证 |
 | `OCR_SIGNATURE_TTL_SECONDS` | `300` | 签名时间戳允许的最大偏差秒数 |
-| `OCR_ALLOWED_IPS` | `""` | 允许访问的 IP 或网段（逗号分隔，留空不限制，回环地址始终放行） |
+| `OCR_ALLOWED_IPS` | `""` | 允许访问的 IP 或网段（逗号分隔，回环地址始终放行） |
+| `OCR_CORS_ORIGINS` | `"*"` | 允许跨域访问的 Origin（逗号分隔，设为空字符串禁用 CORS） |
 | `OCR_WEB_UI` | `false` | 是否启用 `/` Web 界面 |
 | `OCR_ENABLE_DOCS` | `false` | 是否启用 `/docs`、`/redoc`、`/openapi.json` |
 | `OCR_AUTH_MAX_FAILURES` | `10` | 单 IP 鉴权失败上限（触发临时封禁） |

@@ -19,10 +19,11 @@ import pytest
 from conftest import StubOcrManager, make_text_image_bytes
 from fastapi.testclient import TestClient
 
+from ocr_hub import __version__
 from ocr_hub.app import create_app
 from ocr_hub.cli import main as cli_main
 from ocr_hub.config import Settings
-from ocr_hub.security import compute_hmac_signature
+from ocr_hub.security import AuthRateLimiter, ReplayCache, compute_hmac_signature
 
 
 def _sign_headers(
@@ -111,10 +112,15 @@ def test_default_route_lockdown_and_loopback_health(tmp_path: Path) -> None:
         assert ext_client.get("/redoc").status_code == 404
         assert ext_client.get("/openapi.json").status_code == 404
 
+        # Unauthenticated liveness probes (/health, /healthz) stay green externally
+        assert ext_client.get("/health").status_code == 200
+        assert ext_client.get("/health").json() == {"status": "ok"}
+        assert ext_client.get("/healthz").status_code == 200
+
         assert ext_client.get("/v1/health").status_code == 401
         r_ext_health = ext_client.get("/v1/health", headers={"Authorization": f"Bearer {key}"})
         assert r_ext_health.status_code == 200
-        assert r_ext_health.json()["version"] == "0.2.0"
+        assert r_ext_health.json()["version"] == __version__
 
     # Loopback caller (container HEALTHCHECK): /v1/health -> 200 without key, /v1/ocr still 401
     for loopback_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
@@ -334,3 +340,51 @@ def test_auth_rate_limiter_bans_brute_force_ip() -> None:
         for _ in range(5):
             assert loopback.post("/v1/ocr", content=img, headers={"X-API-Key": "bad"}).status_code == 401
         assert loopback.get("/v1/health").status_code == 200
+
+
+def test_hmac_signing_on_chat_completions_and_cache_purge() -> None:
+    secret = "hmac-vision-secret-2026"
+    cfg = Settings(api_key=secret, require_signature=True, signature_ttl_seconds=300)
+    stub = StubOcrManager(cfg)
+    app = create_app(settings=cfg, manager=stub)
+    img = make_text_image_bytes(["SignedVision"])
+    b64_uri = "data:image/png;base64," + base64.b64encode(img).decode("ascii")
+
+    chat_body = json.dumps(
+        {
+            "model": "fast",
+            "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": b64_uri}]}],
+        }
+    ).encode("utf-8")
+
+    with TestClient(app, client=("198.51.100.88", 50000)) as client:
+        # Plain Bearer rejected when require_signature=True
+        r_bearer = client.post(
+            "/v1/chat/completions",
+            content=chat_body,
+            headers={"Authorization": f"Bearer {secret}", "Content-Type": "application/json"},
+        )
+        assert r_bearer.status_code == 401
+        assert r_bearer.json()["detail"] == "需签名认证"
+
+        # HMAC-signed OpenAI Vision request succeeds
+        hdrs = {"Content-Type": "application/json"}
+        hdrs.update(_sign_headers(secret, "POST", "/v1/chat/completions", chat_body))
+        r_ok = client.post("/v1/chat/completions", content=chat_body, headers=hdrs)
+        assert r_ok.status_code == 200
+        assert "Stub" in r_ok.json()["choices"][0]["message"]["content"]
+
+    # Verify ReplayCache and AuthRateLimiter purge_expired reclaim memory
+    rc = ReplayCache(ttl_seconds=1)
+    assert rc.check_and_store("n1") is True
+    assert len(rc) == 1
+    rc._entries["n1"] = time.monotonic() - 1.0
+    assert rc.purge_expired() == 1
+    assert len(rc) == 0
+
+    rl = AuthRateLimiter(max_failures=5, ban_seconds=2, window_seconds=1)
+    rl.record_failure("198.51.100.77")
+    for st in rl._entries.values():
+        st.failures = type(st.failures)([time.monotonic() - 5.0])
+    assert rl.purge_expired() == 1
+    assert len(rl._entries) == 0

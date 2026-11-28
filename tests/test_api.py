@@ -61,7 +61,9 @@ def test_auth_protection_and_public_health() -> None:
 
         r_bearer = client.get("/v1/models", headers={"Authorization": "Bearer top-secret-key"})
         assert r_bearer.status_code == 200
-        assert len(r_bearer.json()) == 2
+        models_body = r_bearer.json()
+        assert models_body["object"] == "list"
+        assert [m["id"] for m in models_body["data"]] == ["fast", "accurate"]
 
         r_xkey = client.post(
             "/v1/ocr",
@@ -241,3 +243,123 @@ def test_cli_preload_and_run_fallback(
     assert cli_main(["run", str(img_file), "--url", "http://127.0.0.1:1", "--json"]) == 0
     out_json = json.loads(capsys.readouterr().out)
     assert out_json["text"] == "示例文本 Stub 123"
+
+
+def test_universal_field_aliases_markdown_urlencoded_and_cors() -> None:
+    settings = Settings(allow_anonymous=True)
+    stub = StubOcrManager(settings)
+    app = create_app(settings=settings, manager=stub)
+    img = make_text_image_bytes(["Universal"])
+    b64_raw = base64.b64encode(img).decode("ascii")
+    b64_uri = f"data:image/png;base64,{b64_raw}"
+
+    with TestClient(app) as client:
+        # CORS preflight
+        r_cors = client.options(
+            "/v1/ocr",
+            headers={
+                "Origin": "https://app.example.com",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "X-OCR-Signature, Content-Type",
+            },
+        )
+        assert r_cors.status_code == 200
+        assert r_cors.headers.get("access-control-allow-origin") == "*"
+
+        # ShareX / GoldenDict multipart `image` field
+        r_sharex = client.post(
+            "/v1/ocr?format=text",
+            files={"image": ("clip.png", img, "image/png")},
+        )
+        assert r_sharex.status_code == 200
+        assert r_sharex.text == "示例文本 Stub 123"
+
+        # JSON `image` / `file` / `data` aliases + `format: markdown`
+        for alias_key in ("image", "file", "data"):
+            r_alias = client.post(
+                "/v1/ocr",
+                json={alias_key: b64_uri, "format": "markdown"},
+            )
+            assert r_alias.status_code == 200
+            assert r_alias.headers["content-type"].startswith("text/markdown")
+            assert r_alias.text == "示例文本 Stub 123"
+
+        # application/x-www-form-urlencoded
+        r_form = client.post(
+            "/v1/ocr",
+            data={"image": b64_raw, "format": "text", "model": "accurate"},
+        )
+        assert r_form.status_code == 200
+        assert r_form.text == "示例文本 Stub 123"
+        assert stub.calls[-1]["model"] == "accurate"
+
+
+def test_openai_vision_chat_completions_sync_and_stream() -> None:
+    settings = Settings(api_key="vision-key")
+    stub = StubOcrManager(settings)
+    app = create_app(settings=settings, manager=stub)
+    img = make_text_image_bytes(["Vision"])
+    b64_uri = "data:image/png;base64," + base64.b64encode(img).decode("ascii")
+    auth = {"Authorization": "Bearer vision-key"}
+
+    with TestClient(app) as client:
+        # Reject unauthenticated
+        assert client.post("/v1/chat/completions", json={"messages": []}).status_code == 401
+
+        # Non-streaming OpenAI Vision request (with unknown model alias auto-mapped)
+        r_chat = client.post(
+            "/v1/chat/completions",
+            headers=auth,
+            json={
+                "model": "gpt-4o-mini",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "Extract text"},
+                            {"type": "image_url", "image_url": {"url": b64_uri}},
+                        ],
+                    }
+                ],
+            },
+        )
+        assert r_chat.status_code == 200
+        body = r_chat.json()
+        assert body["object"] == "chat.completion"
+        assert body["choices"][0]["message"]["content"] == "示例文本 Stub 123"
+        assert stub.calls[-1]["model"] == "fast"
+
+        # Streaming SSE OpenAI Vision request (`ocr-accurate` maps to `accurate`)
+        r_stream = client.post(
+            "/v1/chat/completions",
+            headers=auth,
+            json={
+                "model": "ocr-accurate",
+                "stream": True,
+                "messages": [
+                    {"role": "user", "content": [{"type": "image_url", "image_url": b64_uri}]}
+                ],
+            },
+        )
+        assert r_stream.status_code == 200
+        assert r_stream.headers["content-type"].startswith("text/event-stream")
+        assert "示例文本 Stub 123" in r_stream.text
+        assert "data: [DONE]" in r_stream.text
+        assert stub.calls[-1]["model"] == "accurate"
+
+        # Anti-SSRF: reject remote http(s) image_url
+        r_ssrf = client.post(
+            "/v1/chat/completions",
+            headers=auth,
+            json={
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "image_url": {"url": "http://169.254.169.254/a.png"}}
+                        ],
+                    }
+                ]
+            },
+        )
+        assert r_ssrf.status_code == 400

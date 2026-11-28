@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ocr-hub"
-version = "0.2.0"
+version = "0.3.0"
 description = "Lightweight standalone Chinese and English OCR service"
 requires-python = ">=3.10"
 license = "Apache-2.0"
@@ -46,6 +46,7 @@ packages = ["src/ocr_hub"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 
 [tool.ruff]

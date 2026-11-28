@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 from PIL import Image, ImageDraw, ImageFont
 
+from ocr_hub import __version__
 from ocr_hub.config import ModelTier, Settings
 from ocr_hub.manager import InvalidImageError, OcrManager
 from ocr_hub.schemas import HealthResponse, LineResult, ModelInfo, OcrMeta, OcrResponse
@@ -186,7 +187,7 @@ class StubOcrManager(OcrManager):
     def get_health(self) -> HealthResponse:
         return HealthResponse(
             status="ok",
-            version="0.2.0",
+            version=__version__,
             model_loaded=True,
             active_models=["fast"],
             queue_depth=0,

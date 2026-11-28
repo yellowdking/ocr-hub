@@ -5,19 +5,23 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextlib
 import hmac
 import json
 import re
+import secrets
 import sys
 import time
-from collections.abc import Awaitable, Callable
+import urllib.parse
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from pydantic import ValidationError
 
 from ocr_hub import __version__
@@ -27,8 +31,16 @@ from ocr_hub.schemas import (
     BatchItemResult,
     BatchJsonRequest,
     BatchOcrResponse,
+    ChatCompletionChoice,
+    ChatCompletionMessage,
+    ChatCompletionRequest,
+    ChatCompletionResponse,
+    ChatCompletionUsage,
     HealthResponse,
-    ModelInfo,
+    LineResult,
+    LivenessResponse,
+    ModelCard,
+    ModelListResponse,
     OcrJsonRequest,
     OcrResponse,
 )
@@ -43,10 +55,18 @@ from ocr_hub.security import (
 
 _STATIC_INDEX = Path(__file__).resolve().parent / "static" / "index.html"
 _MAX_BATCH_ITEMS = 16
+_MAX_VISION_IMAGES = 8
+_DATA_URI_RE = re.compile(
+    r"data:(?:image/[a-zA-Z0-9.+-]+|application/pdf);base64,[A-Za-z0-9+/=_-]+",
+)
+_UPLOAD_FIELD_NAMES = ("file", "image", "img", "upload", "document")
+_TEXT_IMAGE_FIELD_NAMES = ("image", "image_base64", "file", "data", "base64")
 
 
 def _decode_base64_image(b64_str: str, max_bytes: int) -> bytes:
     raw_str = b64_str.strip()
+    if raw_str.lower().startswith(("http://", "https://")):
+        raise InvalidImageError("仅支持 Base64 或 data: 图像数据")
     if raw_str.startswith("data:") and "," in raw_str:
         raw_str = raw_str.split(",", 1)[1]
     cleaned = re.sub(r"\s+", "", raw_str)
@@ -144,13 +164,26 @@ def _parse_model_tier(val: Any) -> ModelTier | None:
     raise HTTPException(status_code=422, detail="无效模型档位")
 
 
-def _wants_plain_text(fmt: str | None, accept_header: str) -> bool:
+def _resolve_vision_tier(raw_model: str | None, default_tier: ModelTier) -> ModelTier:
+    if not raw_model:
+        return default_tier
+    lower = raw_model.strip().lower()
+    if lower in ("accurate", "ocr-accurate", "ocr-hub-accurate") or "accurate" in lower:
+        return "accurate"
+    if lower in ("fast", "ocr-fast", "ocr-hub-fast") or "fast" in lower:
+        return "fast"
+    return default_tier
+
+
+def _resolve_output_mode(fmt: str | None, accept_header: str) -> Literal["json", "text", "markdown"]:
     if fmt is not None and fmt.strip():
         normalized = fmt.strip().lower()
         if normalized == "text":
-            return True
+            return "text"
+        if normalized in ("markdown", "md"):
+            return "markdown"
         if normalized == "json":
-            return False
+            return "json"
         raise HTTPException(status_code=422, detail="无效输出格式")
 
     media_types = [
@@ -158,7 +191,77 @@ def _wants_plain_text(fmt: str | None, accept_header: str) -> bool:
         for item in accept_header.split(",")
         if item.strip()
     ]
-    return "text/plain" in media_types and "application/json" not in media_types
+    if "text/markdown" in media_types and "application/json" not in media_types:
+        return "markdown"
+    if "text/plain" in media_types and "application/json" not in media_types:
+        return "text"
+    return "json"
+
+
+def _format_markdown(result: OcrResponse) -> str:
+    if result.meta.pages <= 1 or not result.lines:
+        return result.text
+    by_page: dict[int, list[LineResult]] = {}
+    for line in result.lines:
+        by_page.setdefault(line.page, []).append(line)
+    sections: list[str] = []
+    for page_no in sorted(by_page):
+        page_text = "\n".join(item.text for item in by_page[page_no]).strip()
+        if page_text:
+            sections.append(page_text)
+    return "\n\n---\n\n".join(sections)
+
+
+def _extract_images_from_content(content: Any) -> list[str]:
+    if isinstance(content, str):
+        return _DATA_URI_RE.findall(content)
+
+    found: list[str] = []
+    if not isinstance(content, list):
+        return found
+
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        ptype = str(part.get("type") or "").strip().lower()
+        if ptype in ("image_url", "input_image"):
+            img_url = part.get("image_url")
+            if isinstance(img_url, dict):
+                url_val = img_url.get("url")
+                if isinstance(url_val, str) and url_val.strip():
+                    found.append(url_val.strip())
+            elif isinstance(img_url, str) and img_url.strip():
+                found.append(img_url.strip())
+        elif ptype in ("image", "file"):
+            direct = part.get("image") or part.get("data") or part.get("image_base64")
+            if isinstance(direct, str) and direct.strip():
+                found.append(direct.strip())
+                continue
+            source = part.get("source")
+            if isinstance(source, dict):
+                src_data = source.get("data")
+                if isinstance(src_data, str) and src_data.strip():
+                    found.append(src_data.strip())
+        elif ptype == "text":
+            txt = part.get("text")
+            if isinstance(txt, str):
+                found.extend(_DATA_URI_RE.findall(txt))
+    return found
+
+
+def _extract_vision_images(messages: list[dict[str, Any]]) -> list[str]:
+    # Prefer the most recent user message containing image(s) so multi-turn chat
+    # clients do not repeatedly re-OCR earlier conversation history.
+    for msg in reversed(messages):
+        if str(msg.get("role") or "").lower() == "user":
+            imgs = _extract_images_from_content(msg.get("content"))
+            if imgs:
+                return imgs
+
+    all_imgs: list[str] = []
+    for msg in messages:
+        all_imgs.extend(_extract_images_from_content(msg.get("content")))
+    return all_imgs
 
 
 def _get_client_ip(request: Request) -> str | None:
@@ -187,9 +290,11 @@ def _max_body_bytes_for_request(request: Request, cfg: Settings) -> int:
         if "application/json" in content_type:
             return int(max_bytes * _MAX_BATCH_ITEMS * 1.4) + 131072
         return int(max_bytes * _MAX_BATCH_ITEMS) + 131072
+    if path == "/v1/chat/completions":
+        return int(max_bytes * _MAX_VISION_IMAGES * 1.45) + 131072
     if path == "/v1/ocr":
-        if "application/json" in content_type:
-            return int(max_bytes * 1.4) + 65536
+        if "application/json" in content_type or "application/x-www-form-urlencoded" in content_type:
+            return int(max_bytes * 1.45) + 65536
         if "multipart/form-data" in content_type:
             return max_bytes + 65536
         return max_bytes
@@ -237,6 +342,12 @@ def create_app(
     )
     replay_cache = ReplayCache(ttl_seconds=cfg.signature_ttl_seconds)
 
+    async def _security_cleanup_loop() -> None:
+        while True:
+            await asyncio.sleep(60.0)
+            replay_cache.purge_expired()
+            rate_limiter.purge_expired()
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         if created_key:
@@ -244,9 +355,13 @@ def create_app(
         elif key_path is not None:
             print(f"密钥文件: {key_path}", file=sys.stderr)
         await mgr.start()
+        cleanup_task = asyncio.create_task(_security_cleanup_loop())
         try:
             yield
         finally:
+            cleanup_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await cleanup_task
             await mgr.stop()
 
     app = FastAPI(
@@ -263,6 +378,25 @@ def create_app(
     app.state.ip_allowlist = ip_allowlist
     app.state.rate_limiter = rate_limiter
     app.state.replay_cache = replay_cache
+
+    raw_origins = [o.strip() for o in (cfg.cors_origins or "").split(",") if o.strip()]
+    if raw_origins:
+        wildcard = "*" in raw_origins
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=["*"] if wildcard else raw_origins,
+            allow_credentials=not wildcard,
+            allow_methods=["GET", "POST", "OPTIONS"],
+            allow_headers=[
+                "Authorization",
+                "X-API-Key",
+                "X-OCR-Timestamp",
+                "X-OCR-Nonce",
+                "X-OCR-Signature",
+                "Content-Type",
+                "Accept",
+            ],
+        )
 
     @app.middleware("http")
     async def _security_gate(
@@ -349,6 +483,11 @@ def create_app(
             raise HTTPException(status_code=404, detail="未启用")
         return HTMLResponse(content=_STATIC_INDEX.read_text(encoding="utf-8"))
 
+    @app.get("/health", response_model=LivenessResponse, include_in_schema=False)
+    @app.get("/healthz", response_model=LivenessResponse, include_in_schema=False)
+    async def liveness() -> LivenessResponse:
+        return LivenessResponse(status="ok")
+
     @app.get("/v1/health", response_model=HealthResponse)
     async def health(request: Request) -> HealthResponse:
         if not is_loopback_ip(_get_client_ip(request)):
@@ -357,11 +496,15 @@ def create_app(
 
     @app.get(
         "/v1/models",
-        response_model=list[ModelInfo],
+        response_model=ModelListResponse,
         dependencies=[Depends(verify_auth)],
     )
-    async def models() -> list[ModelInfo]:
-        return mgr.list_models()
+    async def models() -> ModelListResponse:
+        cards = [
+            ModelCard(id=info.name, name=info.name, loaded=info.loaded)
+            for info in mgr.list_models()
+        ]
+        return ModelListResponse(object="list", data=cards)
 
     @app.post(
         "/v1/ocr",
@@ -389,14 +532,34 @@ def create_app(
 
         if "multipart/form-data" in content_type:
             form = await request.form()
-            upload = form.get("file")
-            if upload is None or not hasattr(upload, "read"):
-                raise HTTPException(status_code=400, detail="缺少文件字段 file")
-            data = await upload.read(max_bytes + 1)
-            if len(data) > max_bytes:
-                raise HTTPException(status_code=413, detail="文件过大")
-            if not data:
-                raise InvalidImageError("空文件")
+            upload: Any = None
+            for field_name in _UPLOAD_FIELD_NAMES:
+                candidate = form.get(field_name)
+                if candidate is not None and hasattr(candidate, "read"):
+                    upload = candidate
+                    break
+            if upload is None:
+                for val in form.values():
+                    if hasattr(val, "read"):
+                        upload = val
+                        break
+
+            if upload is not None:
+                data = await upload.read(max_bytes + 1)
+                if len(data) > max_bytes:
+                    raise HTTPException(status_code=413, detail="文件过大")
+                if not data:
+                    raise InvalidImageError("空文件")
+            else:
+                b64_text = ""
+                for field_name in _TEXT_IMAGE_FIELD_NAMES:
+                    raw_val = form.get(field_name)
+                    if isinstance(raw_val, str) and raw_val.strip():
+                        b64_text = raw_val
+                        break
+                if not b64_text:
+                    raise HTTPException(status_code=400, detail="缺少文件字段 file 或 image")
+                data = _decode_base64_image(b64_text, max_bytes)
 
             if eff_model is None and "model" in form:
                 eff_model = _parse_model_tier(form.get("model"))
@@ -414,14 +577,14 @@ def create_app(
                 eff_format = str(fmt_val) if fmt_val is not None else None
 
         elif "application/json" in content_type:
-            json_limit = int(max_bytes * 1.4) + 65536
+            json_limit = int(max_bytes * 1.45) + 65536
             raw_body = await _read_body_bounded(request, json_limit)
             try:
                 payload = OcrJsonRequest.model_validate_json(raw_body)
             except ValidationError as exc:
                 raise RequestValidationError(exc.errors()) from exc
 
-            data = _decode_base64_image(payload.image_base64, max_bytes)
+            data = _decode_base64_image(payload.resolved_image, max_bytes)
             if eff_model is None:
                 eff_model = payload.model
             if eff_roi is None and payload.roi is not None:
@@ -432,6 +595,37 @@ def create_app(
                 eff_preprocess = payload.preprocess
             if min_score is None:
                 eff_min_score = payload.min_score
+            if eff_format is None and payload.format is not None:
+                eff_format = payload.format
+
+        elif "application/x-www-form-urlencoded" in content_type:
+            form_limit = int(max_bytes * 1.45) + 65536
+            raw_body = await _read_body_bounded(request, form_limit)
+            parsed_qs = urllib.parse.parse_qs(
+                raw_body.decode("utf-8", errors="replace"),
+                keep_blank_values=False,
+            )
+            b64_text = ""
+            for field_name in _TEXT_IMAGE_FIELD_NAMES:
+                vals = parsed_qs.get(field_name)
+                if vals and vals[0].strip():
+                    b64_text = vals[0]
+                    break
+            if not b64_text:
+                raise HTTPException(status_code=400, detail="缺少图像字段 image")
+            data = _decode_base64_image(b64_text, max_bytes)
+            if eff_model is None and "model" in parsed_qs:
+                eff_model = _parse_model_tier(parsed_qs["model"][0])
+            if eff_roi is None and "roi" in parsed_qs:
+                eff_roi = _parse_roi(parsed_qs["roi"][0])
+            if sort is None and "sort" in parsed_qs:
+                eff_sort = _parse_bool(parsed_qs["sort"][0], True)
+            if preprocess is None and "preprocess" in parsed_qs:
+                eff_preprocess = _parse_bool(parsed_qs["preprocess"][0], True)
+            if min_score is None and "min_score" in parsed_qs:
+                eff_min_score = _parse_min_score(parsed_qs["min_score"][0], 0.5)
+            if eff_format is None and "format" in parsed_qs:
+                eff_format = parsed_qs["format"][0]
 
         else:
             data = await _read_body_bounded(request, max_bytes)
@@ -447,8 +641,14 @@ def create_app(
             min_score=eff_min_score,
         )
 
-        if _wants_plain_text(eff_format, request.headers.get("accept", "")):
+        out_mode = _resolve_output_mode(eff_format, request.headers.get("accept", ""))
+        if out_mode == "text":
             return PlainTextResponse(content=result.text)
+        if out_mode == "markdown":
+            return PlainTextResponse(
+                content=_format_markdown(result),
+                media_type="text/markdown; charset=utf-8",
+            )
         return result
 
     @app.post(
@@ -470,9 +670,11 @@ def create_app(
 
         if "multipart/form-data" in content_type:
             form = await request.form()
-            raw_files = [f for f in form.getlist("files") if hasattr(f, "read")]
-            if not raw_files:
-                raw_files = [f for f in form.getlist("file") if hasattr(f, "read")]
+            raw_files: list[Any] = []
+            for key_name in ("files", "file", "images", "image"):
+                raw_files = [f for f in form.getlist(key_name) if hasattr(f, "read")]
+                if raw_files:
+                    break
             if not raw_files or len(raw_files) > _MAX_BATCH_ITEMS:
                 raise HTTPException(status_code=400, detail="批量数量需在 1-16 之间")
 
@@ -555,7 +757,7 @@ def create_app(
                 )
                 async with batch_sem:
                     try:
-                        img_bytes = _decode_base64_image(item.image_base64, max_bytes)
+                        img_bytes = _decode_base64_image(item.resolved_image, max_bytes)
                         item_roi = _parse_roi(item.roi) if item.roi is not None else None
                         res = await mgr.recognize_bytes(
                             img_bytes,
@@ -595,6 +797,90 @@ def create_app(
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
         return BatchOcrResponse(items=results, elapsed_ms=elapsed_ms)
+
+    @app.post(
+        "/v1/chat/completions",
+        response_model=ChatCompletionResponse,
+        dependencies=[Depends(verify_auth)],
+    )
+    async def openai_vision_completions(
+        request: Request,
+    ) -> Response | ChatCompletionResponse:
+        max_bytes = int(cfg.max_upload_mb * 1024 * 1024)
+        body_limit = _max_body_bytes_for_request(request, cfg)
+        raw_body = await _read_body_bounded(request, body_limit)
+        try:
+            chat_req = ChatCompletionRequest.model_validate_json(raw_body)
+        except ValidationError as exc:
+            raise RequestValidationError(exc.errors()) from exc
+
+        raw_images = _extract_vision_images(chat_req.messages)
+        if not raw_images:
+            raise HTTPException(status_code=400, detail="消息中未包含图像数据")
+        if len(raw_images) > _MAX_VISION_IMAGES:
+            raise HTTPException(status_code=400, detail=f"单次最多支持 {_MAX_VISION_IMAGES} 张图像")
+
+        tier = _resolve_vision_tier(chat_req.model, cfg.default_model)
+        texts: list[str] = []
+        for raw_img in raw_images:
+            img_bytes = _decode_base64_image(raw_img, max_bytes)
+            ocr_res = await mgr.recognize_bytes(img_bytes, model=tier)
+            if ocr_res.text:
+                texts.append(ocr_res.text)
+
+        merged_text = "\n\n".join(texts)
+        completion_id = f"chatcmpl-{secrets.token_hex(12)}"
+        created_ts = int(time.time())
+        model_label = (chat_req.model or tier).strip() or tier
+
+        if chat_req.stream:
+            async def _sse_stream() -> AsyncIterator[bytes]:
+                role_chunk = {
+                    "id": completion_id,
+                    "object": "chat.completion.chunk",
+                    "created": created_ts,
+                    "model": model_label,
+                    "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+                }
+                yield f"data: {json.dumps(role_chunk, ensure_ascii=False)}\n\n".encode()
+                content_chunk = {
+                    "id": completion_id,
+                    "object": "chat.completion.chunk",
+                    "created": created_ts,
+                    "model": model_label,
+                    "choices": [{"index": 0, "delta": {"content": merged_text}, "finish_reason": None}],
+                }
+                yield f"data: {json.dumps(content_chunk, ensure_ascii=False)}\n\n".encode()
+                stop_chunk = {
+                    "id": completion_id,
+                    "object": "chat.completion.chunk",
+                    "created": created_ts,
+                    "model": model_label,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                }
+                yield f"data: {json.dumps(stop_chunk, ensure_ascii=False)}\n\n".encode()
+                yield b"data: [DONE]\n\n"
+
+            return StreamingResponse(_sse_stream(), media_type="text/event-stream")
+
+        tok_est = max(1, len(merged_text) // 2) if merged_text else 0
+        return ChatCompletionResponse(
+            id=completion_id,
+            created=created_ts,
+            model=model_label,
+            choices=[
+                ChatCompletionChoice(
+                    index=0,
+                    message=ChatCompletionMessage(role="assistant", content=merged_text),
+                    finish_reason="stop",
+                )
+            ],
+            usage=ChatCompletionUsage(
+                prompt_tokens=len(raw_images) * 64,
+                completion_tokens=tok_est,
+                total_tokens=len(raw_images) * 64 + tok_est,
+            ),
+        )
 
     return app
 

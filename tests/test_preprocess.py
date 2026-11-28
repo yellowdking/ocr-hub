@@ -43,6 +43,18 @@ def test_rgba_transparent_composited_onto_white() -> None:
     assert decoded.getpixel((5, 5)) == (10, 20, 30)
 
 
+def test_dark_mode_light_strokes_on_transparent_auto_inverted() -> None:
+    rgba = Image.new("RGBA", (60, 40), (0, 0, 0, 0))
+    for x in range(10, 30):
+        rgba.putpixel((x, 15), (245, 248, 246, 255))
+    decoded = decode_image_bytes(_encode_pil(rgba))
+    assert decoded.mode == "RGB"
+    # Background becomes white and bright stroke becomes dark for high-contrast OCR
+    assert decoded.getpixel((0, 0)) == (255, 255, 255)
+    r, g, b = decoded.getpixel((15, 15))
+    assert max(r, g, b) < 20
+
+
 def test_palette_and_grayscale_conversion() -> None:
     gray = Image.new("L", (32, 32), 128)
     decoded = decode_image_bytes(_encode_pil(gray))

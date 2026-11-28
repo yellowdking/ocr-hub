@@ -73,7 +73,9 @@ jobs:
             exit 1
           fi
 
-          # Loopback health check inside container (used by HEALTHCHECK) + CLI key check
+          # Unauthenticated /health liveness + loopback /v1/health + CLI key check
+          curl -fsS http://127.0.0.1:18620/health
+          echo ""
           docker exec ocr-hub-test python -c "import urllib.request; assert urllib.request.urlopen('http://127.0.0.1:18620/v1/health', timeout=3).status == 200"
           [ "$(docker exec ocr-hub-test ocr-hub key)" = "${CI_KEY}" ]
 

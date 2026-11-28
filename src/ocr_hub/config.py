@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     require_signature: bool = False
     signature_ttl_seconds: int = 300
     allowed_ips: str = ""
+    cors_origins: str = "*"
     web_ui: bool = False
     enable_docs: bool = False
     auth_max_failures: int = 10

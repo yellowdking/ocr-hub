@@ -2,22 +2,35 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field, model_validator
 
 from ocr_hub.config import ModelTier
+
+OutputFormat = Literal["text", "json", "markdown", "md"]
 
 __all__ = [
     "BatchItemResult",
     "BatchJsonItem",
     "BatchJsonRequest",
     "BatchOcrResponse",
+    "ChatCompletionChoice",
+    "ChatCompletionMessage",
+    "ChatCompletionRequest",
+    "ChatCompletionResponse",
+    "ChatCompletionUsage",
     "HealthResponse",
     "LineResult",
+    "LivenessResponse",
+    "ModelCard",
     "ModelInfo",
+    "ModelListResponse",
     "ModelTier",
     "OcrJsonRequest",
     "OcrMeta",
     "OcrResponse",
+    "OutputFormat",
 ]
 
 
@@ -44,12 +57,31 @@ class OcrResponse(BaseModel):
 
 
 class OcrJsonRequest(BaseModel):
-    image_base64: str
+    image: str | None = None
+    image_base64: str | None = None
+    file: str | None = None
+    data: str | None = None
+    base64: str | None = None
     model: ModelTier | None = None
-    roi: list[int] | None = None
+    roi: list[int] | str | None = None
     sort: bool = True
     preprocess: bool = True
     min_score: float = Field(default=0.5, ge=0.0, le=1.0)
+    format: OutputFormat | None = None
+
+    @model_validator(mode="after")
+    def _ensure_image_payload(self) -> OcrJsonRequest:
+        for candidate in (self.image, self.image_base64, self.file, self.data, self.base64):
+            if isinstance(candidate, str) and candidate.strip():
+                return self
+        raise ValueError("缺少图像字段（支持 image / image_base64 / file / data）")
+
+    @property
+    def resolved_image(self) -> str:
+        for candidate in (self.image, self.image_base64, self.file, self.data, self.base64):
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate
+        return ""
 
 
 class BatchJsonItem(OcrJsonRequest):
@@ -82,6 +114,24 @@ class ModelInfo(BaseModel):
     loaded: bool
 
 
+class ModelCard(BaseModel):
+    id: str
+    name: ModelTier
+    object: Literal["model"] = "model"
+    created: int = 1700000000
+    owned_by: str = "ocr-hub"
+    loaded: bool
+
+
+class ModelListResponse(BaseModel):
+    object: Literal["list"] = "list"
+    data: list[ModelCard]
+
+
+class LivenessResponse(BaseModel):
+    status: str = "ok"
+
+
 class HealthResponse(BaseModel):
     status: str
     version: str
@@ -89,3 +139,37 @@ class HealthResponse(BaseModel):
     active_models: list[str]
     queue_depth: int
     uptime_s: float
+
+
+class ChatCompletionRequest(BaseModel):
+    model: str | None = None
+    messages: list[dict[str, Any]]
+    stream: bool = False
+    temperature: float | None = None
+    max_tokens: int | None = None
+
+
+class ChatCompletionMessage(BaseModel):
+    role: Literal["assistant"] = "assistant"
+    content: str
+
+
+class ChatCompletionChoice(BaseModel):
+    index: int = 0
+    message: ChatCompletionMessage
+    finish_reason: Literal["stop"] = "stop"
+
+
+class ChatCompletionUsage(BaseModel):
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+
+
+class ChatCompletionResponse(BaseModel):
+    id: str
+    object: Literal["chat.completion"] = "chat.completion"
+    created: int
+    model: str
+    choices: list[ChatCompletionChoice]
+    usage: ChatCompletionUsage
