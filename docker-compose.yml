@@ -1,6 +1,6 @@
 services:
   ocr-hub:
-    image: ghcr.io/yellowdking/ocr-hub:latest
+    image: bbplin/ocr-hub:latest
     build:
       context: .
       dockerfile: Dockerfile

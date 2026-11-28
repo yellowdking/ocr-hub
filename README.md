@@ -17,7 +17,7 @@ docker run -d \
   --name ocr-hub \
   -p 18620:18620 \
   --restart unless-stopped \
-  ghcr.io/yellowdking/ocr-hub:latest
+  bbplin/ocr-hub:latest
 ```
 
 镜像已内置默认中英文快速模型（`fast`），启动后可直接访问：
