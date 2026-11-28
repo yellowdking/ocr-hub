@@ -14,9 +14,19 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(env_prefix="OCR_", extra="ignore")
 
-    host: str = "0.0.0.0"
+    host: str = "127.0.0.1"
     port: int = 18620
     api_key: str = ""
+    allow_anonymous: bool = False
+    require_signature: bool = False
+    signature_ttl_seconds: int = 300
+    allowed_ips: str = ""
+    web_ui: bool = False
+    enable_docs: bool = False
+    auth_max_failures: int = 10
+    auth_ban_seconds: int = 600
+    ssl_certfile: str = ""
+    ssl_keyfile: str = ""
     default_model: ModelTier = "fast"
     preload_default: bool = False
     idle_unload_seconds: int = 300

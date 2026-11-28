@@ -8,7 +8,9 @@ import binascii
 import hmac
 import json
 import re
+import sys
 import time
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any
@@ -29,6 +31,14 @@ from ocr_hub.schemas import (
     ModelInfo,
     OcrJsonRequest,
     OcrResponse,
+)
+from ocr_hub.security import (
+    AuthRateLimiter,
+    IpAllowlist,
+    ReplayCache,
+    is_loopback_ip,
+    resolve_api_key,
+    verify_hmac_signature,
 )
 
 _STATIC_INDEX = Path(__file__).resolve().parent / "static" / "index.html"
@@ -151,6 +161,41 @@ def _wants_plain_text(fmt: str | None, accept_header: str) -> bool:
     return "text/plain" in media_types and "application/json" not in media_types
 
 
+def _get_client_ip(request: Request) -> str | None:
+    return request.client.host if request.client else None
+
+
+def _extract_header_token(request: Request) -> str | None:
+    auth_header = request.headers.get("authorization", "")
+    if auth_header.lower().startswith("bearer "):
+        token = auth_header[7:].strip()
+        if token:
+            return token
+    api_key_header = request.headers.get("x-api-key")
+    if api_key_header is not None:
+        token = api_key_header.strip()
+        if token:
+            return token
+    return None
+
+
+def _max_body_bytes_for_request(request: Request, cfg: Settings) -> int:
+    max_bytes = int(cfg.max_upload_mb * 1024 * 1024)
+    path = request.url.path
+    content_type = request.headers.get("content-type", "").lower()
+    if path == "/v1/ocr/batch":
+        if "application/json" in content_type:
+            return int(max_bytes * _MAX_BATCH_ITEMS * 1.4) + 131072
+        return int(max_bytes * _MAX_BATCH_ITEMS) + 131072
+    if path == "/v1/ocr":
+        if "application/json" in content_type:
+            return int(max_bytes * 1.4) + 65536
+        if "multipart/form-data" in content_type:
+            return max_bytes + 65536
+        return max_bytes
+    return 65536
+
+
 async def _read_body_bounded(request: Request, max_bytes: int) -> bytes:
     content_length = request.headers.get("content-length")
     if content_length:
@@ -160,6 +205,12 @@ async def _read_body_bounded(request: Request, max_bytes: int) -> bytes:
         except ValueError:
             pass
 
+    cached = getattr(request, "_body", None)
+    if isinstance(cached, bytes):
+        if len(cached) > max_bytes:
+            raise HTTPException(status_code=413, detail="文件过大")
+        return cached
+
     chunks: list[bytes] = []
     total = 0
     async for chunk in request.stream():
@@ -167,7 +218,9 @@ async def _read_body_bounded(request: Request, max_bytes: int) -> bytes:
         if total > max_bytes:
             raise HTTPException(status_code=413, detail="文件过大")
         chunks.append(chunk)
-    return b"".join(chunks)
+    body = b"".join(chunks)
+    request._body = body
+    return body
 
 
 def create_app(
@@ -176,9 +229,20 @@ def create_app(
 ) -> FastAPI:
     cfg = settings or get_settings()
     mgr = manager or OcrManager(cfg)
+    active_key, key_path, created_key = resolve_api_key(cfg)
+    ip_allowlist = IpAllowlist(cfg.allowed_ips)
+    rate_limiter = AuthRateLimiter(
+        max_failures=cfg.auth_max_failures,
+        ban_seconds=cfg.auth_ban_seconds,
+    )
+    replay_cache = ReplayCache(ttl_seconds=cfg.signature_ttl_seconds)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        if created_key:
+            print(f"密钥已生成: {active_key} ({key_path})", file=sys.stderr)
+        elif key_path is not None:
+            print(f"密钥文件: {key_path}", file=sys.stderr)
         await mgr.start()
         try:
             yield
@@ -189,9 +253,28 @@ def create_app(
         title="OCR",
         version=__version__,
         lifespan=lifespan,
+        docs_url="/docs" if cfg.enable_docs else None,
+        redoc_url="/redoc" if cfg.enable_docs else None,
+        openapi_url="/openapi.json" if cfg.enable_docs else None,
     )
     app.state.settings = cfg
     app.state.manager = mgr
+    app.state.api_key = active_key
+    app.state.ip_allowlist = ip_allowlist
+    app.state.rate_limiter = rate_limiter
+    app.state.replay_cache = replay_cache
+
+    @app.middleware("http")
+    async def _security_gate(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        client_ip = _get_client_ip(request)
+        if not ip_allowlist.is_allowed(client_ip):
+            return JSONResponse(status_code=403, content={"detail": "禁止访问"})
+        if rate_limiter.is_banned(client_ip):
+            return JSONResponse(status_code=429, content={"detail": "请求受限"})
+        return await call_next(request)
 
     @app.exception_handler(InvalidImageError)
     async def _handle_invalid_image(_request: Request, exc: InvalidImageError) -> JSONResponse:
@@ -201,28 +284,75 @@ def create_app(
     async def _handle_queue_full(_request: Request, exc: QueueFullError) -> JSONResponse:
         return JSONResponse(status_code=429, content={"detail": str(exc) or "队列已满"})
 
-    def verify_auth(request: Request) -> None:
-        expected = cfg.api_key
-        if not expected:
+    async def verify_auth(request: Request) -> None:
+        if not active_key:
             return
-        auth_header = request.headers.get("authorization", "")
-        bearer_token: str | None = None
-        if auth_header.lower().startswith("bearer "):
-            bearer_token = auth_header[7:].strip()
-        api_key_header = request.headers.get("x-api-key")
-        candidate = bearer_token if bearer_token is not None else api_key_header
-        if not candidate or not hmac.compare_digest(
+
+        client_ip = _get_client_ip(request)
+        ts_hdr = request.headers.get("x-ocr-timestamp")
+        nonce_hdr = request.headers.get("x-ocr-nonce")
+        sig_hdr = request.headers.get("x-ocr-signature")
+        if ts_hdr is not None or nonce_hdr is not None or sig_hdr is not None:
+            if not (ts_hdr and nonce_hdr and sig_hdr):
+                rate_limiter.record_failure(client_ip)
+                raise HTTPException(status_code=401, detail="签名无效")
+
+            body_bytes = await _read_body_bounded(
+                request,
+                _max_body_bytes_for_request(request, cfg),
+            )
+            path_with_query = request.url.path + (
+                f"?{request.url.query}" if request.url.query else ""
+            )
+            valid_sig = verify_hmac_signature(
+                active_key,
+                timestamp=ts_hdr,
+                nonce=nonce_hdr,
+                signature=sig_hdr,
+                method=request.method,
+                path_with_query=path_with_query,
+                body=body_bytes,
+                ttl_seconds=cfg.signature_ttl_seconds,
+                replay_cache=replay_cache,
+            )
+            if valid_sig:
+                rate_limiter.record_success(client_ip)
+                return
+            rate_limiter.record_failure(client_ip)
+            raise HTTPException(status_code=401, detail="签名无效")
+
+        if cfg.require_signature:
+            rate_limiter.record_failure(client_ip)
+            raise HTTPException(status_code=401, detail="需签名认证")
+
+        candidate = _extract_header_token(request)
+        if candidate and hmac.compare_digest(
             candidate.encode("utf-8"),
-            expected.encode("utf-8"),
+            active_key.encode("utf-8"),
         ):
-            raise HTTPException(status_code=401, detail="未授权")
+            rate_limiter.record_success(client_ip)
+            return
+
+        rate_limiter.record_failure(client_ip)
+        raise HTTPException(status_code=401, detail="未授权")
 
     @app.get("/", response_class=HTMLResponse, include_in_schema=False)
-    async def index() -> HTMLResponse:
+    async def index(request: Request) -> HTMLResponse:
+        if not cfg.web_ui:
+            if active_key:
+                candidate = _extract_header_token(request)
+                if not candidate or not hmac.compare_digest(
+                    candidate.encode("utf-8"),
+                    active_key.encode("utf-8"),
+                ):
+                    rate_limiter.record_failure(_get_client_ip(request))
+            raise HTTPException(status_code=404, detail="未启用")
         return HTMLResponse(content=_STATIC_INDEX.read_text(encoding="utf-8"))
 
     @app.get("/v1/health", response_model=HealthResponse)
-    async def health() -> HealthResponse:
+    async def health(request: Request) -> HealthResponse:
+        if not is_loopback_ip(_get_client_ip(request)):
+            await verify_auth(request)
         return mgr.get_health()
 
     @app.get(

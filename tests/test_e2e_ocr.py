@@ -16,7 +16,7 @@ def test_real_mixed_chinese_english_ocr(shared_real_manager: OcrManager) -> None
     line2 = "混合识别 Ready 9527" if has_cjk else "Mixed Ready 9527"
     png_bytes = make_text_image_bytes([line1, line2], width=820, height=240, font_size=44)
 
-    app = create_app(settings=Settings(), manager=shared_real_manager)
+    app = create_app(settings=Settings(allow_anonymous=True), manager=shared_real_manager)
     with TestClient(app) as client:
         resp = client.post(
             "/v1/ocr",
@@ -62,7 +62,7 @@ def test_real_rgba_transparent_and_roi_crop(shared_real_manager: OcrManager) -> 
         font_size=42,
     )
 
-    app = create_app(settings=Settings(), manager=shared_real_manager)
+    app = create_app(settings=Settings(allow_anonymous=True), manager=shared_real_manager)
     with TestClient(app) as client:
         r_rgba = client.post("/v1/ocr?format=text", content=rgba_bytes)
         assert r_rgba.status_code == 200
@@ -87,7 +87,7 @@ def test_real_multipage_pdf_ocr(shared_real_manager: OcrManager) -> None:
     p2 = ["第二页 PageTwo 202"] if has_cjk else ["PageTwo 202"]
     pdf_bytes = make_pdf_bytes([p1, p2])
 
-    app = create_app(settings=Settings(), manager=shared_real_manager)
+    app = create_app(settings=Settings(allow_anonymous=True), manager=shared_real_manager)
     with TestClient(app) as client:
         resp = client.post(
             "/v1/ocr",

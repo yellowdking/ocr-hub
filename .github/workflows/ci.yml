@@ -49,14 +49,18 @@ jobs:
           docker build -t ocr-hub:ci .
           docker image ls ocr-hub:ci
 
-      - name: Run container and verify OCR endpoint
+      - name: Run container and verify security + OCR endpoint
         run: |
           set -euo pipefail
-          docker run -d --name ocr-hub-test -p 18620:18620 ocr-hub:ci
+          CI_KEY="ci-secret-token-2026"
+          docker run -d --name ocr-hub-test \
+            -p 127.0.0.1:18620:18620 \
+            -e OCR_API_KEY="${CI_KEY}" \
+            ocr-hub:ci
 
           ready=0
           for i in $(seq 1 60); do
-            if curl -fsS http://127.0.0.1:18620/v1/health >/dev/null 2>&1; then
+            if curl -fsS -H "X-API-Key: ${CI_KEY}" http://127.0.0.1:18620/v1/health >/dev/null 2>&1; then
               ready=1
               break
             fi
@@ -69,7 +73,11 @@ jobs:
             exit 1
           fi
 
-          curl -fsS http://127.0.0.1:18620/v1/health
+          # Loopback health check inside container (used by HEALTHCHECK) + CLI key check
+          docker exec ocr-hub-test python -c "import urllib.request; assert urllib.request.urlopen('http://127.0.0.1:18620/v1/health', timeout=3).status == 200"
+          [ "$(docker exec ocr-hub-test ocr-hub key)" = "${CI_KEY}" ]
+
+          curl -fsS -H "X-API-Key: ${CI_KEY}" http://127.0.0.1:18620/v1/health
           echo ""
 
           docker exec ocr-hub-test python -c "
@@ -82,10 +90,29 @@ jobs:
           "
           docker cp ocr-hub-test:/tmp/smoke.png /tmp/smoke.png
 
+          # Assert default Web UI lockdown (404) and unauthenticated OCR rejection (401)
+          root_code=$(curl -sS -o /dev/null -w "%{http_code}" "http://127.0.0.1:18620/")
+          echo "GET / -> HTTP ${root_code}"
+          if [ "${root_code}" != "404" ]; then
+            docker logs ocr-hub-test
+            exit 1
+          fi
+
+          unauth_code=$(curl -sS -o /dev/null -w "%{http_code}" \
+            -F "file=@/tmp/smoke.png" \
+            "http://127.0.0.1:18620/v1/ocr")
+          echo "Unauthenticated POST /v1/ocr -> HTTP ${unauth_code}"
+          if [ "${unauth_code}" != "401" ]; then
+            docker logs ocr-hub-test
+            exit 1
+          fi
+
+          # Assert authenticated OCR succeeds (200)
           http_code=$(curl -sS -o /tmp/ocr_out.txt -w "%{http_code}" \
+            -H "X-API-Key: ${CI_KEY}" \
             -F "file=@/tmp/smoke.png" \
             "http://127.0.0.1:18620/v1/ocr?format=text")
-          echo "POST /v1/ocr?format=text -> HTTP ${http_code}"
+          echo "Authenticated POST /v1/ocr?format=text -> HTTP ${http_code}"
           echo "Recognized text: $(cat /tmp/ocr_out.txt)"
 
           if [ "${http_code}" != "200" ]; then

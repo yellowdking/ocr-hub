@@ -17,7 +17,8 @@ from ocr_hub.manager import QueueFullError
 
 
 def test_web_ui_served_and_minimalist_copy_rule() -> None:
-    app = create_app(settings=Settings(), manager=StubOcrManager())
+    settings = Settings(allow_anonymous=True, web_ui=True)
+    app = create_app(settings=settings, manager=StubOcrManager(settings))
     with TestClient(app) as client:
         resp = client.get("/")
         assert resp.status_code == 200
@@ -42,17 +43,20 @@ def test_web_ui_served_and_minimalist_copy_rule() -> None:
 
 
 def test_auth_protection_and_public_health() -> None:
-    settings = Settings(api_key="top-secret-key")
+    settings = Settings(api_key="top-secret-key", web_ui=True)
     app = create_app(settings=settings, manager=StubOcrManager(settings))
     img = make_text_image_bytes(["Auth"])
 
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         assert client.get("/").status_code == 200
         assert client.get("/v1/health").status_code == 200
 
         assert client.get("/v1/models").status_code == 401
         assert client.post("/v1/ocr", content=img).status_code == 401
-        assert client.post("/v1/ocr/batch", json={"items": [{"image_base64": "e30="}]}).status_code == 401
+        assert (
+            client.post("/v1/ocr/batch", json={"items": [{"image_base64": "e30="}]}).status_code
+            == 401
+        )
         assert client.get("/v1/models", headers={"X-API-Key": "wrong"}).status_code == 401
 
         r_bearer = client.get("/v1/models", headers={"Authorization": "Bearer top-secret-key"})
@@ -69,8 +73,9 @@ def test_auth_protection_and_public_health() -> None:
 
 
 def test_ocr_all_three_input_modes_and_plain_text() -> None:
-    stub = StubOcrManager()
-    app = create_app(settings=Settings(), manager=stub)
+    settings = Settings(allow_anonymous=True)
+    stub = StubOcrManager(settings)
+    app = create_app(settings=settings, manager=stub)
     img = make_text_image_bytes(["InputModes"])
     b64_raw = base64.b64encode(img).decode("ascii")
     b64_uri = f"data:image/png;base64,{b64_raw}"
@@ -125,7 +130,7 @@ def test_ocr_all_three_input_modes_and_plain_text() -> None:
 
 
 def test_error_status_codes_400_413_429() -> None:
-    settings = Settings(max_upload_mb=1)
+    settings = Settings(max_upload_mb=1, allow_anonymous=True)
     stub = StubOcrManager(settings)
     app = create_app(settings=settings, manager=stub)
     oversized = b"x" * (1024 * 1024 + 64)
@@ -139,8 +144,10 @@ def test_error_status_codes_400_413_429() -> None:
         # 413 payload too large across all 3 modes
         assert client.post("/v1/ocr", content=oversized).status_code == 413
         assert (
-            client.post("/v1/ocr", files={"file": ("big.bin", oversized, "application/octet-stream")})
-            .status_code
+            client.post(
+                "/v1/ocr",
+                files={"file": ("big.bin", oversized, "application/octet-stream")},
+            ).status_code
             == 413
         )
         big_b64 = base64.b64encode(oversized).decode("ascii")
@@ -151,14 +158,16 @@ def test_error_status_codes_400_413_429() -> None:
         async def recognize_bytes(self, *_args: object, **_kwargs: object):  # type: ignore[override]
             raise QueueFullError("busy")
 
-    busy_app = create_app(settings=Settings(), manager=_BusyManager())
+    busy_settings = Settings(allow_anonymous=True)
+    busy_app = create_app(settings=busy_settings, manager=_BusyManager(busy_settings))
     with TestClient(busy_app) as client:
         assert client.post("/v1/ocr", content=b"img").status_code == 429
 
 
 def test_batch_limits_and_partial_failure_isolation() -> None:
-    stub = StubOcrManager()
-    app = create_app(settings=Settings(), manager=stub)
+    settings = Settings(allow_anonymous=True)
+    stub = StubOcrManager(settings)
+    app = create_app(settings=settings, manager=stub)
     good = make_text_image_bytes(["BatchOK"])
     good_b64 = base64.b64encode(good).decode("ascii")
     bad_b64 = base64.b64encode(b"CORRUPT_DATA").decode("ascii")
@@ -209,6 +218,9 @@ def test_cli_preload_and_run_fallback(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    monkeypatch.setenv("OCR_MODEL_DIR", str(tmp_path))
+    monkeypatch.delenv("OCR_API_KEY", raising=False)
+
     called: list[tuple[str, str]] = []
     monkeypatch.setattr(
         "ocr_hub.manager.preload_model",
