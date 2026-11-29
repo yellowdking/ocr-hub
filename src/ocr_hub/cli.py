@@ -1,22 +1,18 @@
-"""Command-line interface for OCR Hub."""
+"""Command-line interface for OCR Hub (`serve`, `preload`, `run`, `proxy`, `key`)."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-import contextlib
 import json
-import secrets
 import sys
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from collections.abc import Sequence
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from ocr_hub.client import DEFAULT_OCR_PORT, OcrClient, OcrClientError, parse_endpoint
 from ocr_hub.config import ModelTier, Settings, get_settings
-from ocr_hub.security import compute_hmac_signature, resolve_api_key
+from ocr_hub.security import resolve_auth_config
 
 
 def _build_parser(settings: Settings) -> argparse.ArgumentParser:
@@ -30,7 +26,7 @@ def _build_parser(settings: Settings) -> argparse.ArgumentParser:
     serve_p.add_argument("--ssl-certfile", default="", help="证书路径")
     serve_p.add_argument("--ssl-keyfile", default="", help="私钥路径")
 
-    subparsers.add_parser("key", help="查看密钥")
+    subparsers.add_parser("key", help="查看鉴权状态")
 
     preload_p = subparsers.add_parser("preload", help="预载模型")
     preload_p.add_argument(
@@ -42,142 +38,25 @@ def _build_parser(settings: Settings) -> argparse.ArgumentParser:
 
     run_p = subparsers.add_parser("run", help="识别文件")
     run_p.add_argument("path", help="文件路径")
-    run_p.add_argument(
-        "--url",
-        default=f"http://127.0.0.1:{settings.port}",
-        help="服务地址",
-    )
+    run_p.add_argument("--host", default="", help="远程主机 IP 或域名")
+    run_p.add_argument("--port", type=int, default=settings.port, help="远程端口")
+    run_p.add_argument("--url", default="", help="服务地址")
     run_p.add_argument(
         "--model",
         choices=["fast", "accurate"],
         default=None,
         help="模型档位",
     )
-    run_p.add_argument("--api-key", default=None, help="访问密钥")
-    run_p.add_argument("--sign", action="store_true", help="请求签名")
+    run_p.add_argument("--api-key", default="", help="可选私有密钥")
+    run_p.add_argument("--sign", action="store_true", help="兼容保留参数")
     run_p.add_argument("--json", dest="as_json", action="store_true", help="输出 JSON")
 
+    proxy_p = subparsers.add_parser("proxy", help="本地回环免签桥接代理")
+    proxy_p.add_argument("--remote", required=True, help="远端服务地址 (如 ip:18620)")
+    proxy_p.add_argument("--listen", default="127.0.0.1:18621", help="本地回环监听地址")
+    proxy_p.add_argument("--api-key", default="", help="可选私有密钥")
+
     return parser
-
-
-def _resolve_cli_run_key(settings: Settings, explicit_key: str | None, *, sign: bool) -> str:
-    if explicit_key is not None:
-        return explicit_key.strip()
-    if settings.api_key.strip() or settings.allow_anonymous:
-        return resolve_api_key(settings)[0]
-    key_dir = (
-        Path(settings.model_dir.strip()).expanduser()
-        if settings.model_dir.strip()
-        else (Path.home() / ".cache" / "ocr-hub")
-    )
-    if (key_dir / ".api_key").is_file() or sign:
-        return resolve_api_key(settings)[0]
-    return ""
-
-
-def _build_auth_headers(
-    *,
-    api_key: str,
-    sign: bool,
-    method: str,
-    url: str,
-    body: bytes,
-) -> dict[str, str]:
-    if not api_key:
-        return {}
-    if not sign:
-        return {"X-API-Key": api_key}
-
-    parsed = urllib.parse.urlsplit(url)
-    path_with_query = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
-    ts = str(int(time.time()))
-    nonce = secrets.token_hex(16)
-    sig = compute_hmac_signature(
-        api_key,
-        ts,
-        nonce,
-        method,
-        path_with_query,
-        body,
-    )
-    return {
-        "X-OCR-Timestamp": ts,
-        "X-OCR-Nonce": nonce,
-        "X-OCR-Signature": sig,
-    }
-
-
-def _extract_http_error_detail(exc: urllib.error.HTTPError) -> str:
-    detail = exc.reason
-    try:
-        with contextlib.suppress(ValueError, UnicodeDecodeError, OSError):
-            err_body = json.loads(exc.read().decode("utf-8"))
-            detail = err_body.get("detail", detail)
-    finally:
-        with contextlib.suppress(Exception):
-            exc.close()
-    return str(detail)
-
-
-def _try_remote_ocr(
-    data: bytes,
-    *,
-    base_url: str,
-    model: ModelTier | None,
-    api_key: str,
-    sign: bool = False,
-    explicit_auth: bool = False,
-) -> dict | None:
-    root = base_url.rstrip("/")
-    health_url = f"{root}/v1/health"
-    health_headers = _build_auth_headers(
-        api_key=api_key,
-        sign=sign,
-        method="GET",
-        url=health_url,
-        body=b"",
-    )
-    health_req = urllib.request.Request(health_url, headers=health_headers, method="GET")
-    try:
-        with urllib.request.urlopen(health_req, timeout=1.5) as resp:
-            if resp.status != 200:
-                return None
-    except urllib.error.HTTPError as exc:
-        code = exc.code
-        if explicit_auth and code in (401, 403, 429):
-            raise RuntimeError(_extract_http_error_detail(exc)) from exc
-        with contextlib.suppress(Exception):
-            exc.close()
-        return None
-    except (urllib.error.URLError, TimeoutError, OSError):
-        return None
-
-    query = urllib.parse.urlencode({"model": model}) if model else ""
-    ocr_url = f"{root}/v1/ocr?{query}" if query else f"{root}/v1/ocr"
-    content_type = "application/pdf" if data.startswith(b"%PDF-") else "application/octet-stream"
-    headers = {"Content-Type": content_type, "Accept": "application/json"}
-    headers.update(
-        _build_auth_headers(
-            api_key=api_key,
-            sign=sign,
-            method="POST",
-            url=ocr_url,
-            body=data,
-        )
-    )
-
-    req = urllib.request.Request(ocr_url, data=data, headers=headers, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        if exc.code == 401 and not explicit_auth:
-            with contextlib.suppress(Exception):
-                exc.close()
-            return None
-        raise RuntimeError(_extract_http_error_detail(exc)) from exc
-    except (urllib.error.URLError, TimeoutError, OSError):
-        return None
 
 
 async def _run_local_ocr(
@@ -195,6 +74,77 @@ async def _run_local_ocr(
         return result.model_dump()
     finally:
         await mgr.stop()
+
+
+def create_loopback_proxy_server(
+    remote: str,
+    listen: str = "127.0.0.1:18621",
+    *,
+    api_key: str = "",
+) -> ThreadingHTTPServer:
+    """Create a local loopback HTTP server that forwards requests to remote OCR Hub via `OHP-v1`."""
+    scheme, r_host, r_port, _ = parse_endpoint(remote, DEFAULT_OCR_PORT)
+    client = OcrClient(r_host, r_port, scheme=scheme, api_key=api_key)
+
+    raw_listen = listen.strip() or "127.0.0.1:18621"
+    if ":" in raw_listen:
+        l_host, l_port_s = raw_listen.rsplit(":", 1)
+        l_host = l_host.strip("[]") or "127.0.0.1"
+        l_port = int(l_port_s)
+    else:
+        l_host, l_port = raw_listen, 18621
+
+    class _BridgeHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def _forward(self) -> None:
+            if self.path in ("/health", "/healthz"):
+                body = b'{"status":"ok"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            length = int(self.headers.get("Content-Length", "0"))
+            req_body = self.rfile.read(length) if length > 0 else b""
+            fwd_headers: dict[str, str] = {}
+            for hdr_name in ("Content-Type", "Accept"):
+                val = self.headers.get(hdr_name)
+                if val:
+                    fwd_headers[hdr_name] = val
+
+            try:
+                status, ct, resp_bytes = client.request_raw(
+                    self.command,
+                    self.path,
+                    body=req_body,
+                    headers=fwd_headers,
+                )
+                self.send_response(status)
+                if ct:
+                    self.send_header("Content-Type", ct)
+                self.send_header("Content-Length", str(len(resp_bytes)))
+                self.end_headers()
+                self.wfile.write(resp_bytes)
+            except OcrClientError as exc:
+                code = exc.status_code if exc.status_code >= 400 else 502
+                err_bytes = json.dumps({"detail": str(exc)}, ensure_ascii=False).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(err_bytes)))
+                self.end_headers()
+                self.wfile.write(err_bytes)
+
+        def do_GET(self) -> None:
+            self._forward()
+
+        def do_POST(self) -> None:
+            self._forward()
+
+    return ThreadingHTTPServer((l_host, l_port), _BridgeHandler)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -218,8 +168,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "key":
-        active_key, _, _ = resolve_api_key(settings)
-        print(active_key if active_key else "未启用密钥")
+        mode, active_key, _, _ = resolve_auth_config(settings)
+        if mode == "key" and active_key:
+            print(active_key)
+        elif mode == "none":
+            print("未启用密钥")
+        else:
+            print("内置协议防护")
         return 0
 
     if args.command == "preload":
@@ -228,36 +183,64 @@ def main(argv: Sequence[str] | None = None) -> int:
         preload_model(args.model, settings.model_dir)
         return 0
 
+    if args.command == "proxy":
+        srv = create_loopback_proxy_server(args.remote, args.listen, api_key=args.api_key)
+        addr_h, addr_p = srv.server_address[:2]
+        print(f"本地桥接已启动: http://{addr_h}:{addr_p} -> {args.remote}", file=sys.stderr)
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            srv.server_close()
+        return 0
+
     if args.command == "run":
         file_path = Path(args.path)
         if not file_path.is_file():
             print(f"文件不存在: {args.path}", file=sys.stderr)
             raise SystemExit(1)
 
-        effective_key = _resolve_cli_run_key(settings, args.api_key, sign=args.sign)
-        if args.sign and not effective_key:
-            print("缺少密钥", file=sys.stderr)
-            raise SystemExit(1)
-
         data = file_path.read_bytes()
+        explicit_remote = bool(args.host or args.api_key or args.sign)
+        target_host = args.url or args.host or "127.0.0.1"
+        effective_key = args.api_key.strip() or settings.api_key.strip()
+
+        payload: dict | None = None
         try:
-            payload = _try_remote_ocr(
-                data,
-                base_url=args.url,
-                model=args.model,
+            scheme, host_clean, port_clean, _ = parse_endpoint(target_host, args.port)
+            client = OcrClient(
+                host_clean,
+                port_clean,
+                scheme=scheme,
                 api_key=effective_key,
-                sign=args.sign,
-                explicit_auth=bool(args.sign or args.api_key is not None),
+                timeout=30.0 if explicit_remote else 2.5,
             )
-            if payload is None:
-                if args.sign:
-                    raise RuntimeError("连接失败")
+            res = client.recognize_bytes(
+                data,
+                mime="application/pdf" if data.startswith(b"%PDF-") else "application/octet-stream",
+                fmt="json",
+                model=args.model,
+            )
+            assert isinstance(res, dict)
+            payload = res
+        except OcrClientError as exc:
+            if explicit_remote or exc.status_code in (401, 403, 413, 429):
+                print(str(exc), file=sys.stderr)
+                raise SystemExit(1) from exc
+        except Exception as exc:
+            if explicit_remote:
+                print(str(exc), file=sys.stderr)
+                raise SystemExit(1) from exc
+
+        if payload is None:
+            try:
                 payload = asyncio.run(
                     _run_local_ocr(data, settings=settings, model=args.model)
                 )
-        except Exception as exc:
-            print(str(exc), file=sys.stderr)
-            raise SystemExit(1) from exc
+            except Exception as exc:
+                print(str(exc), file=sys.stderr)
+                raise SystemExit(1) from exc
 
         if args.as_json:
             print(json.dumps(payload, ensure_ascii=False, indent=2))

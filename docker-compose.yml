@@ -6,19 +6,20 @@ services:
       dockerfile: Dockerfile
     container_name: ocr-hub
     ports:
-      - "127.0.0.1:18620:18620"
+      - "18620:18620"
     environment:
       OCR_HOST: "0.0.0.0"
       OCR_PORT: "18620"
+      OCR_AUTH_MODE: "builtin"
       OCR_DEFAULT_MODEL: "fast"
       OCR_PRELOAD_DEFAULT: "false"
       OCR_IDLE_UNLOAD_SECONDS: "300"
       OCR_MAX_CONCURRENCY: "1"
       OCR_MAX_QUEUE: "16"
       OCR_MAX_UPLOAD_MB: "15"
+      OCR_RATE_LIMIT_RPM: "30"
       OCR_WEB_UI: "false"
       OCR_ENABLE_DOCS: "false"
-      # OCR_API_KEY: "your-secret-key"
     volumes:
       - ocr-models:/opt/ocr-hub/models
     security_opt:

@@ -20,6 +20,8 @@ __all__ = [
     "ChatCompletionRequest",
     "ChatCompletionResponse",
     "ChatCompletionUsage",
+    "HandshakeRequest",
+    "HandshakeResponse",
     "HealthResponse",
     "LineResult",
     "LivenessResponse",
@@ -130,6 +132,20 @@ class ModelListResponse(BaseModel):
 
 class LivenessResponse(BaseModel):
     status: str = "ok"
+
+
+class HandshakeRequest(BaseModel):
+    client_nonce: str
+    ts: int
+    client: str = "ocr-hub-sdk/1"
+
+
+class HandshakeResponse(BaseModel):
+    protocol: str = "OHP-v1"
+    ticket: str
+    server_nonce: str
+    server_time: int
+    expires_in: int = 600
 
 
 class HealthResponse(BaseModel):

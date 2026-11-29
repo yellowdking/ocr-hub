@@ -1,4 +1,4 @@
-"""FastAPI HTTP application for OCR Hub."""
+"""FastAPI HTTP application for OCR Hub (`v0.4.0` with zero-config `OHP-v1` anti-abuse gate)."""
 
 from __future__ import annotations
 
@@ -36,6 +36,8 @@ from ocr_hub.schemas import (
     ChatCompletionRequest,
     ChatCompletionResponse,
     ChatCompletionUsage,
+    HandshakeRequest,
+    HandshakeResponse,
     HealthResponse,
     LineResult,
     LivenessResponse,
@@ -45,12 +47,19 @@ from ocr_hub.schemas import (
     OcrResponse,
 )
 from ocr_hub.security import (
+    OHP_VERSION,
     AuthRateLimiter,
     IpAllowlist,
+    IpConcurrencyLimiter,
+    IpQuotaLimiter,
     ReplayCache,
+    derive_session_key,
     is_loopback_ip,
-    resolve_api_key,
+    issue_ohp_ticket,
+    resolve_auth_config,
+    verify_handshake_proof,
     verify_hmac_signature,
+    verify_ohp_ticket,
 )
 
 _STATIC_INDEX = Path(__file__).resolve().parent / "static" / "index.html"
@@ -250,8 +259,6 @@ def _extract_images_from_content(content: Any) -> list[str]:
 
 
 def _extract_vision_images(messages: list[dict[str, Any]]) -> list[str]:
-    # Prefer the most recent user message containing image(s) so multi-turn chat
-    # clients do not repeatedly re-OCR earlier conversation history.
     for msg in reversed(messages):
         if str(msg.get("role") or "").lower() == "user":
             imgs = _extract_images_from_content(msg.get("content"))
@@ -260,7 +267,8 @@ def _extract_vision_images(messages: list[dict[str, Any]]) -> list[str]:
 
     all_imgs: list[str] = []
     for msg in messages:
-        all_imgs.extend(_extract_images_from_content(msg.get("content")))
+        all_imgs.extend(_extract_images_from_content(msg.get("content"))
+    )
     return all_imgs
 
 
@@ -334,11 +342,23 @@ def create_app(
 ) -> FastAPI:
     cfg = settings or get_settings()
     mgr = manager or OcrManager(cfg)
-    active_key, key_path, created_key = resolve_api_key(cfg)
+    auth_mode, active_key, key_path, created_key = resolve_auth_config(cfg)
+    server_secret = secrets.token_bytes(32)
     ip_allowlist = IpAllowlist(cfg.allowed_ips)
     rate_limiter = AuthRateLimiter(
         max_failures=cfg.auth_max_failures,
         ban_seconds=cfg.auth_ban_seconds,
+    )
+    ocr_quota_limiter = IpQuotaLimiter(
+        rpm=cfg.rate_limit_rpm,
+        burst=cfg.rate_limit_burst,
+    )
+    handshake_limiter = IpQuotaLimiter(
+        rpm=cfg.handshake_rpm,
+        burst=max(4, min(10, cfg.handshake_rpm)),
+    )
+    ip_concurrency_limiter = IpConcurrencyLimiter(
+        max_inflight=cfg.max_per_ip_inflight,
     )
     replay_cache = ReplayCache(ttl_seconds=cfg.signature_ttl_seconds)
 
@@ -347,6 +367,8 @@ def create_app(
             await asyncio.sleep(60.0)
             replay_cache.purge_expired()
             rate_limiter.purge_expired()
+            ocr_quota_limiter.purge_expired()
+            handshake_limiter.purge_expired()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -374,9 +396,14 @@ def create_app(
     )
     app.state.settings = cfg
     app.state.manager = mgr
+    app.state.auth_mode = auth_mode
     app.state.api_key = active_key
+    app.state.server_secret = server_secret
     app.state.ip_allowlist = ip_allowlist
     app.state.rate_limiter = rate_limiter
+    app.state.ocr_quota_limiter = ocr_quota_limiter
+    app.state.handshake_limiter = handshake_limiter
+    app.state.ip_concurrency_limiter = ip_concurrency_limiter
     app.state.replay_cache = replay_cache
 
     raw_origins = [o.strip() for o in (cfg.cors_origins or "").split(",") if o.strip()]
@@ -390,6 +417,8 @@ def create_app(
             allow_headers=[
                 "Authorization",
                 "X-API-Key",
+                "X-OCR-Proof",
+                "X-OCR-Ticket",
                 "X-OCR-Timestamp",
                 "X-OCR-Nonce",
                 "X-OCR-Signature",
@@ -419,13 +448,61 @@ def create_app(
         return JSONResponse(status_code=429, content={"detail": str(exc) or "队列已满"})
 
     async def verify_auth(request: Request) -> None:
-        if not active_key:
+        if auth_mode == "none":
             return
 
         client_ip = _get_client_ip(request)
+        ticket_hdr = request.headers.get("x-ocr-ticket")
         ts_hdr = request.headers.get("x-ocr-timestamp")
         nonce_hdr = request.headers.get("x-ocr-nonce")
         sig_hdr = request.headers.get("x-ocr-signature")
+
+        # Built-in zero-config OHP-v1 mode (default)
+        if auth_mode == "builtin":
+            if not (ticket_hdr and ts_hdr and nonce_hdr and sig_hdr):
+                rate_limiter.record_failure(client_ip)
+                raise HTTPException(status_code=401, detail="需协议握手认证")
+
+            ticket_info = verify_ohp_ticket(
+                app.state.server_secret,
+                ticket_hdr,
+                client_ip=client_ip,
+            )
+            if ticket_info is None:
+                rate_limiter.record_failure(client_ip)
+                raise HTTPException(status_code=401, detail="票据无效")
+
+            client_nonce, server_nonce, is_expired = ticket_info
+            if is_expired:
+                raise HTTPException(status_code=401, detail="票据已过期")
+
+            body_bytes = await _read_body_bounded(
+                request,
+                _max_body_bytes_for_request(request, cfg),
+            )
+            path_with_query = request.url.path + (
+                f"?{request.url.query}" if request.url.query else ""
+            )
+            session_key = derive_session_key(client_nonce, server_nonce)
+            valid_sig = verify_hmac_signature(
+                session_key,
+                timestamp=ts_hdr,
+                nonce=nonce_hdr,
+                signature=sig_hdr,
+                method=request.method,
+                path_with_query=path_with_query,
+                body=body_bytes,
+                ttl_seconds=cfg.signature_ttl_seconds,
+                replay_cache=replay_cache,
+            )
+            if valid_sig:
+                rate_limiter.record_success(client_ip)
+                return
+
+            rate_limiter.record_failure(client_ip)
+            raise HTTPException(status_code=401, detail="签名无效")
+
+        # Explicit private `key` mode (when OCR_API_KEY is configured or OCR_AUTH_MODE=key)
         if ts_hdr is not None or nonce_hdr is not None or sig_hdr is not None:
             if not (ts_hdr and nonce_hdr and sig_hdr):
                 rate_limiter.record_failure(client_ip)
@@ -470,16 +547,16 @@ def create_app(
         rate_limiter.record_failure(client_ip)
         raise HTTPException(status_code=401, detail="未授权")
 
+    async def enforce_ocr_quota(request: Request) -> None:
+        client_ip = _get_client_ip(request)
+        if not ocr_quota_limiter.allow(client_ip):
+            raise HTTPException(status_code=429, detail="请求过于频繁")
+
     @app.get("/", response_class=HTMLResponse, include_in_schema=False)
     async def index(request: Request) -> HTMLResponse:
         if not cfg.web_ui:
-            if active_key:
-                candidate = _extract_header_token(request)
-                if not candidate or not hmac.compare_digest(
-                    candidate.encode("utf-8"),
-                    active_key.encode("utf-8"),
-                ):
-                    rate_limiter.record_failure(_get_client_ip(request))
+            if auth_mode != "none":
+                rate_limiter.record_failure(_get_client_ip(request))
             raise HTTPException(status_code=404, detail="未启用")
         return HTMLResponse(content=_STATIC_INDEX.read_text(encoding="utf-8"))
 
@@ -487,6 +564,55 @@ def create_app(
     @app.get("/healthz", response_model=LivenessResponse, include_in_schema=False)
     async def liveness() -> LivenessResponse:
         return LivenessResponse(status="ok")
+
+    @app.post("/v1/handshake", response_model=HandshakeResponse)
+    async def handshake(request: Request) -> HandshakeResponse | JSONResponse:
+        client_ip = _get_client_ip(request)
+        if not handshake_limiter.allow(client_ip):
+            raise HTTPException(status_code=429, detail="握手过于频繁")
+
+        raw_body = await _read_body_bounded(request, 4096)
+        try:
+            hs_req = HandshakeRequest.model_validate_json(raw_body)
+        except ValidationError as exc:
+            rate_limiter.record_failure(client_ip)
+            raise HTTPException(status_code=401, detail="握手参数无效") from exc
+
+        proof_hdr = request.headers.get("x-ocr-proof", "")
+        if not verify_handshake_proof(
+            ts=hs_req.ts,
+            client_nonce=hs_req.client_nonce,
+            client_name=hs_req.client,
+            proof=proof_hdr,
+        ):
+            rate_limiter.record_failure(client_ip)
+            raise HTTPException(status_code=401, detail="握手证明无效")
+
+        srv_now = int(time.time())
+        if abs(srv_now - hs_req.ts) > cfg.signature_ttl_seconds:
+            return JSONResponse(
+                status_code=409,
+                content={"detail": "时钟偏差", "server_time": srv_now},
+            )
+
+        rate_limiter.record_success(client_ip)
+        ttl = max(60, int(cfg.ticket_ttl_seconds))
+        server_nonce = secrets.token_hex(16)
+        exp = srv_now + ttl
+        ticket = issue_ohp_ticket(
+            app.state.server_secret,
+            client_nonce=hs_req.client_nonce,
+            server_nonce=server_nonce,
+            exp=exp,
+            client_ip=client_ip,
+        )
+        return HandshakeResponse(
+            protocol=OHP_VERSION,
+            ticket=ticket,
+            server_nonce=server_nonce,
+            server_time=srv_now,
+            expires_in=ttl,
+        )
 
     @app.get("/v1/health", response_model=HealthResponse)
     async def health(request: Request) -> HealthResponse:
@@ -509,7 +635,7 @@ def create_app(
     @app.post(
         "/v1/ocr",
         response_model=OcrResponse,
-        dependencies=[Depends(verify_auth)],
+        dependencies=[Depends(verify_auth), Depends(enforce_ocr_quota)],
     )
     async def ocr_single(
         request: Request,
@@ -632,14 +758,18 @@ def create_app(
             if not data:
                 raise InvalidImageError("空请求体")
 
-        result = await mgr.recognize_bytes(
-            data,
-            model=eff_model,
-            roi=eff_roi,
-            sort=eff_sort,
-            preprocess=eff_preprocess,
-            min_score=eff_min_score,
-        )
+        client_ip = _get_client_ip(request)
+        with ip_concurrency_limiter.guard(client_ip) as allowed_slot:
+            if not allowed_slot:
+                raise HTTPException(status_code=429, detail="并发请求过多")
+            result = await mgr.recognize_bytes(
+                data,
+                model=eff_model,
+                roi=eff_roi,
+                sort=eff_sort,
+                preprocess=eff_preprocess,
+                min_score=eff_min_score,
+            )
 
         out_mode = _resolve_output_mode(eff_format, request.headers.get("accept", ""))
         if out_mode == "text":
@@ -654,7 +784,7 @@ def create_app(
     @app.post(
         "/v1/ocr/batch",
         response_model=BatchOcrResponse,
-        dependencies=[Depends(verify_auth)],
+        dependencies=[Depends(verify_auth), Depends(enforce_ocr_quota)],
     )
     async def ocr_batch(
         request: Request,
@@ -667,133 +797,138 @@ def create_app(
         max_bytes = int(cfg.max_upload_mb * 1024 * 1024)
         content_type = request.headers.get("content-type", "").lower()
         batch_sem = asyncio.Semaphore(max(1, cfg.max_concurrency))
+        client_ip = _get_client_ip(request)
 
-        if "multipart/form-data" in content_type:
-            form = await request.form()
-            raw_files: list[Any] = []
-            for key_name in ("files", "file", "images", "image"):
-                raw_files = [f for f in form.getlist(key_name) if hasattr(f, "read")]
-                if raw_files:
-                    break
-            if not raw_files or len(raw_files) > _MAX_BATCH_ITEMS:
-                raise HTTPException(status_code=400, detail="批量数量需在 1-16 之间")
+        with ip_concurrency_limiter.guard(client_ip) as allowed_slot:
+            if not allowed_slot:
+                raise HTTPException(status_code=429, detail="并发请求过多")
 
-            eff_model = model if model is not None else _parse_model_tier(form.get("model"))
-            eff_sort = sort if sort is not None else _parse_bool(form.get("sort"), True)
-            eff_preprocess = (
-                preprocess if preprocess is not None else _parse_bool(form.get("preprocess"), True)
-            )
-            eff_min_score = (
-                min_score if min_score is not None else _parse_min_score(form.get("min_score"), 0.5)
-            )
+            if "multipart/form-data" in content_type:
+                form = await request.form()
+                raw_files: list[Any] = []
+                for key_name in ("files", "file", "images", "image"):
+                    raw_files = [f for f in form.getlist(key_name) if hasattr(f, "read")]
+                    if raw_files:
+                        break
+                if not raw_files or len(raw_files) > _MAX_BATCH_ITEMS:
+                    raise HTTPException(status_code=400, detail="批量数量需在 1-16 之间")
 
-            file_payloads: list[tuple[str | None, bytes | None, str | None]] = []
-            for upload in raw_files:
-                fname = getattr(upload, "filename", None)
-                chunk = await upload.read(max_bytes + 1)
-                if len(chunk) > max_bytes:
-                    file_payloads.append((fname, None, "文件过大"))
-                elif not chunk:
-                    file_payloads.append((fname, None, "空文件"))
-                else:
-                    file_payloads.append((fname, chunk, None))
-
-            async def _run_upload(
-                idx: int,
-                item_tuple: tuple[str | None, bytes | None, str | None],
-            ) -> BatchItemResult:
-                fname, img_bytes, pre_err = item_tuple
-                if pre_err is not None or img_bytes is None:
-                    return BatchItemResult(index=idx, filename=fname, ok=False, error=pre_err)
-                async with batch_sem:
-                    try:
-                        res = await mgr.recognize_bytes(
-                            img_bytes,
-                            model=eff_model,
-                            sort=eff_sort,
-                            preprocess=eff_preprocess,
-                            min_score=eff_min_score,
-                        )
-                        return BatchItemResult(index=idx, filename=fname, ok=True, result=res)
-                    except Exception as exc:  # noqa: BLE001
-                        return BatchItemResult(
-                            index=idx,
-                            filename=fname,
-                            ok=False,
-                            error=str(exc) or type(exc).__name__,
-                        )
-
-            results = list(
-                await asyncio.gather(
-                    *(_run_upload(i, item) for i, item in enumerate(file_payloads))
+                eff_model = model if model is not None else _parse_model_tier(form.get("model"))
+                eff_sort = sort if sort is not None else _parse_bool(form.get("sort"), True)
+                eff_preprocess = (
+                    preprocess if preprocess is not None else _parse_bool(form.get("preprocess"), True)
                 )
-            )
-
-        elif "application/json" in content_type:
-            json_limit = int(max_bytes * _MAX_BATCH_ITEMS * 1.4) + 131072
-            raw_body = await _read_body_bounded(request, json_limit)
-            try:
-                batch_req = BatchJsonRequest.model_validate_json(raw_body)
-            except ValidationError as exc:
-                raise RequestValidationError(exc.errors()) from exc
-
-            if not batch_req.items or len(batch_req.items) > _MAX_BATCH_ITEMS:
-                raise HTTPException(status_code=400, detail="批量数量需在 1-16 之间")
-
-            base_model = model if model is not None else batch_req.model
-            base_sort = sort if sort is not None else batch_req.sort
-            base_preprocess = preprocess if preprocess is not None else batch_req.preprocess
-            base_min_score = min_score if min_score is not None else batch_req.min_score
-
-            async def _run_json_item(idx: int) -> BatchItemResult:
-                item = batch_req.items[idx]
-                item_model = item.model if item.model is not None else base_model
-                item_sort = item.sort if "sort" in item.model_fields_set else base_sort
-                item_preprocess = (
-                    item.preprocess if "preprocess" in item.model_fields_set else base_preprocess
+                eff_min_score = (
+                    min_score if min_score is not None else _parse_min_score(form.get("min_score"), 0.5)
                 )
-                item_min_score = (
-                    item.min_score if "min_score" in item.model_fields_set else base_min_score
+
+                file_payloads: list[tuple[str | None, bytes | None, str | None]] = []
+                for upload in raw_files:
+                    fname = getattr(upload, "filename", None)
+                    chunk = await upload.read(max_bytes + 1)
+                    if len(chunk) > max_bytes:
+                        file_payloads.append((fname, None, "文件过大"))
+                    elif not chunk:
+                        file_payloads.append((fname, None, "空文件"))
+                    else:
+                        file_payloads.append((fname, chunk, None))
+
+                async def _run_upload(
+                    idx: int,
+                    item_tuple: tuple[str | None, bytes | None, str | None],
+                ) -> BatchItemResult:
+                    fname, img_bytes, pre_err = item_tuple
+                    if pre_err is not None or img_bytes is None:
+                        return BatchItemResult(index=idx, filename=fname, ok=False, error=pre_err)
+                    async with batch_sem:
+                        try:
+                            res = await mgr.recognize_bytes(
+                                img_bytes,
+                                model=eff_model,
+                                sort=eff_sort,
+                                preprocess=eff_preprocess,
+                                min_score=eff_min_score,
+                            )
+                            return BatchItemResult(index=idx, filename=fname, ok=True, result=res)
+                        except Exception as exc:  # noqa: BLE001
+                            return BatchItemResult(
+                                index=idx,
+                                filename=fname,
+                                ok=False,
+                                error=str(exc) or type(exc).__name__,
+                            )
+
+                results = list(
+                    await asyncio.gather(
+                        *(_run_upload(i, item) for i, item in enumerate(file_payloads))
+                    )
                 )
-                async with batch_sem:
-                    try:
-                        img_bytes = _decode_base64_image(item.resolved_image, max_bytes)
-                        item_roi = _parse_roi(item.roi) if item.roi is not None else None
-                        res = await mgr.recognize_bytes(
-                            img_bytes,
-                            model=item_model,
-                            roi=item_roi,
-                            sort=item_sort,
-                            preprocess=item_preprocess,
-                            min_score=item_min_score,
-                        )
-                        return BatchItemResult(
-                            index=idx,
-                            filename=item.filename,
-                            ok=True,
-                            result=res,
-                        )
-                    except HTTPException as exc:
-                        return BatchItemResult(
-                            index=idx,
-                            filename=item.filename,
-                            ok=False,
-                            error=str(exc.detail),
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        return BatchItemResult(
-                            index=idx,
-                            filename=item.filename,
-                            ok=False,
-                            error=str(exc) or type(exc).__name__,
-                        )
 
-            results = list(
-                await asyncio.gather(*(_run_json_item(i) for i in range(len(batch_req.items))))
-            )
+            elif "application/json" in content_type:
+                json_limit = int(max_bytes * _MAX_BATCH_ITEMS * 1.4) + 131072
+                raw_body = await _read_body_bounded(request, json_limit)
+                try:
+                    batch_req = BatchJsonRequest.model_validate_json(raw_body)
+                except ValidationError as exc:
+                    raise RequestValidationError(exc.errors()) from exc
 
-        else:
-            raise HTTPException(status_code=400, detail="不支持的请求格式")
+                if not batch_req.items or len(batch_req.items) > _MAX_BATCH_ITEMS:
+                    raise HTTPException(status_code=400, detail="批量数量需在 1-16 之间")
+
+                base_model = model if model is not None else batch_req.model
+                base_sort = sort if sort is not None else batch_req.sort
+                base_preprocess = preprocess if preprocess is not None else batch_req.preprocess
+                base_min_score = min_score if min_score is not None else batch_req.min_score
+
+                async def _run_json_item(idx: int) -> BatchItemResult:
+                    item = batch_req.items[idx]
+                    item_model = item.model if item.model is not None else base_model
+                    item_sort = item.sort if "sort" in item.model_fields_set else base_sort
+                    item_preprocess = (
+                        item.preprocess if "preprocess" in item.model_fields_set else base_preprocess
+                    )
+                    item_min_score = (
+                        item.min_score if "min_score" in item.model_fields_set else base_min_score
+                    )
+                    async with batch_sem:
+                        try:
+                            img_bytes = _decode_base64_image(item.resolved_image, max_bytes)
+                            item_roi = _parse_roi(item.roi) if item.roi is not None else None
+                            res = await mgr.recognize_bytes(
+                                img_bytes,
+                                model=item_model,
+                                roi=item_roi,
+                                sort=item_sort,
+                                preprocess=item_preprocess,
+                                min_score=item_min_score,
+                            )
+                            return BatchItemResult(
+                                index=idx,
+                                filename=item.filename,
+                                ok=True,
+                                result=res,
+                            )
+                        except HTTPException as exc:
+                            return BatchItemResult(
+                                index=idx,
+                                filename=item.filename,
+                                ok=False,
+                                error=str(exc.detail),
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            return BatchItemResult(
+                                index=idx,
+                                filename=item.filename,
+                                ok=False,
+                                error=str(exc) or type(exc).__name__,
+                            )
+
+                results = list(
+                    await asyncio.gather(*(_run_json_item(i) for i in range(len(batch_req.items))))
+                )
+
+            else:
+                raise HTTPException(status_code=400, detail="不支持的请求格式")
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
         return BatchOcrResponse(items=results, elapsed_ms=elapsed_ms)
@@ -801,7 +936,7 @@ def create_app(
     @app.post(
         "/v1/chat/completions",
         response_model=ChatCompletionResponse,
-        dependencies=[Depends(verify_auth)],
+        dependencies=[Depends(verify_auth), Depends(enforce_ocr_quota)],
     )
     async def openai_vision_completions(
         request: Request,
@@ -822,11 +957,15 @@ def create_app(
 
         tier = _resolve_vision_tier(chat_req.model, cfg.default_model)
         texts: list[str] = []
-        for raw_img in raw_images:
-            img_bytes = _decode_base64_image(raw_img, max_bytes)
-            ocr_res = await mgr.recognize_bytes(img_bytes, model=tier)
-            if ocr_res.text:
-                texts.append(ocr_res.text)
+        client_ip = _get_client_ip(request)
+        with ip_concurrency_limiter.guard(client_ip) as allowed_slot:
+            if not allowed_slot:
+                raise HTTPException(status_code=429, detail="并发请求过多")
+            for raw_img in raw_images:
+                img_bytes = _decode_base64_image(raw_img, max_bytes)
+                ocr_res = await mgr.recognize_bytes(img_bytes, model=tier)
+                if ocr_res.text:
+                    texts.append(ocr_res.text)
 
         merged_text = "\n\n".join(texts)
         completion_id = f"chatcmpl-{secrets.token_hex(12)}"

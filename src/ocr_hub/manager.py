@@ -21,6 +21,7 @@ from ocr_hub.preprocess import (
     PreparedImage,
     prepare_image,
     prepare_pil_image,
+    sniff_supported_magic,
     sort_lines_reading_order,
 )
 from ocr_hub.schemas import HealthResponse, LineResult, ModelInfo, OcrMeta, OcrResponse
@@ -240,6 +241,8 @@ class OcrManager:
         t0 = time.perf_counter()
         if not data:
             raise InvalidImageError("Empty input bytes")
+        if not sniff_supported_magic(data):
+            raise InvalidImageError("不支持的文件格式")
 
         effective_min_score = max(0.0, min(1.0, float(min_score)))
 
@@ -365,6 +368,8 @@ class OcrManager:
             raise ValueError(f"Unsupported model tier: {tier!r}")
         if not data:
             raise InvalidImageError("Empty input bytes")
+        if not sniff_supported_magic(data):
+            raise InvalidImageError("不支持的文件格式")
 
         needs_queue = self._semaphore.locked() or self._waiting_count > 0
         if needs_queue:

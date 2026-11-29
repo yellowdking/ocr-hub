@@ -1,5 +1,7 @@
-"""Standalone Chinese and English OCR service."""
+"""Standalone Chinese and English OCR service with zero-config OHP-v1 protocol."""
 
-__all__ = ["__version__"]
+from ocr_hub.client import DEFAULT_OCR_PORT, OcrClient
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
+
+__all__ = ["DEFAULT_OCR_PORT", "OcrClient", "__version__"]

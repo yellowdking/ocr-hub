@@ -7,6 +7,7 @@ from typing import Literal
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ModelTier = Literal["fast", "accurate"]
+AuthMode = Literal["builtin", "key", "none"]
 
 
 class Settings(BaseSettings):
@@ -16,16 +17,22 @@ class Settings(BaseSettings):
 
     host: str = "127.0.0.1"
     port: int = 18620
+    auth_mode: AuthMode = "builtin"
     api_key: str = ""
     allow_anonymous: bool = False
     require_signature: bool = False
     signature_ttl_seconds: int = 300
+    ticket_ttl_seconds: int = 600
     allowed_ips: str = ""
     cors_origins: str = "*"
     web_ui: bool = False
     enable_docs: bool = False
     auth_max_failures: int = 10
     auth_ban_seconds: int = 600
+    rate_limit_rpm: int = 30
+    rate_limit_burst: int = 10
+    handshake_rpm: int = 20
+    max_per_ip_inflight: int = 2
     ssl_certfile: str = ""
     ssl_keyfile: str = ""
     default_model: ModelTier = "fast"

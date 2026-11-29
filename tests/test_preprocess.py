@@ -14,6 +14,7 @@ from ocr_hub.preprocess import (
     decode_image_bytes,
     prepare_image,
     prepare_pil_image,
+    sniff_supported_magic,
     sort_lines_reading_order,
     sort_reading_order,
     validate_and_crop_roi,
@@ -32,6 +33,16 @@ def test_decode_corrupt_and_empty_bytes() -> None:
         decode_image_bytes(b"")
     with pytest.raises(InvalidImageError):
         decode_image_bytes(b"not-an-image-at-all")
+
+
+def test_magic_byte_prefilter() -> None:
+    img = Image.new("RGB", (16, 16), (255, 255, 255))
+    for fmt in ("PNG", "JPEG", "WEBP", "BMP", "GIF", "TIFF"):
+        assert sniff_supported_magic(_encode_pil(img, fmt=fmt)) is True
+    assert sniff_supported_magic(b"%PDF-1.7\n...") is True
+    assert sniff_supported_magic(b"") is False
+    assert sniff_supported_magic(b"<html>not an image</html>") is False
+    assert sniff_supported_magic(b"\x00\x01\x02\x03\x04\x05\x06\x07") is False
 
 
 def test_rgba_transparent_composited_onto_white() -> None:

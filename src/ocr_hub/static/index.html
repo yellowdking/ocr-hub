@@ -312,6 +312,144 @@
   let lastMeta = null;
   let busy = false;
   let baseState = { text: "待机", kind: "" };
+  let ohpSession = null;
+
+  const OHP_KEY = "ocr-hub-protocol-v1:9f4c2e7a1b8d3065e4a9c7d2f1803b56";
+
+  // Compact pure-JS SHA-256 & HMAC-SHA256 so built-in handshake works on both HTTP and HTTPS
+  const K256 = new Uint32Array([
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+  ]);
+
+  function sha256Bytes(msgBytes) {
+    const H = new Uint32Array([
+      0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19
+    ]);
+    const bitLen = msgBytes.length * 8;
+    const padLen = ((msgBytes.length + 9 + 63) & ~63);
+    const buf = new Uint8Array(padLen);
+    buf.set(msgBytes);
+    buf[msgBytes.length] = 0x80;
+    const dv = new DataView(buf.buffer);
+    dv.setUint32(padLen - 8, Math.floor(bitLen / 0x100000000), false);
+    dv.setUint32(padLen - 4, bitLen >>> 0, false);
+    const W = new Uint32Array(64);
+    for (let off = 0; off < padLen; off += 64) {
+      for (let i = 0; i < 16; i++) W[i] = dv.getUint32(off + i * 4, false);
+      for (let i = 16; i < 64; i++) {
+        const x = W[i - 15], y = W[i - 2];
+        const s0 = ((x >>> 7) | (x << 25)) ^ ((x >>> 18) | (x << 14)) ^ (x >>> 3);
+        const s1 = ((y >>> 17) | (y << 15)) ^ ((y >>> 19) | (y << 13)) ^ (y >>> 10);
+        W[i] = (W[i - 16] + s0 + W[i - 7] + s1) >>> 0;
+      }
+      let [a, b, c, d, e, f, g, h] = H;
+      for (let i = 0; i < 64; i++) {
+        const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+        const ch = (e & f) ^ (~e & g);
+        const t1 = (h + S1 + ch + K256[i] + W[i]) >>> 0;
+        const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+        const maj = (a & b) ^ (a & c) ^ (b & c);
+        const t2 = (S0 + maj) >>> 0;
+        h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+      }
+      H[0] = (H[0] + a) >>> 0; H[1] = (H[1] + b) >>> 0; H[2] = (H[2] + c) >>> 0; H[3] = (H[3] + d) >>> 0;
+      H[4] = (H[4] + e) >>> 0; H[5] = (H[5] + f) >>> 0; H[6] = (H[6] + g) >>> 0; H[7] = (H[7] + h) >>> 0;
+    }
+    const out = new Uint8Array(32);
+    const odv = new DataView(out.buffer);
+    for (let i = 0; i < 8; i++) odv.setUint32(i * 4, H[i], false);
+    return out;
+  }
+
+  const enc = new TextEncoder();
+  function toHex(u8) {
+    let s = "";
+    for (let i = 0; i < u8.length; i++) s += u8[i].toString(16).padStart(2, "0");
+    return s;
+  }
+  function randHex(nBytes) {
+    const b = new Uint8Array(nBytes);
+    crypto.getRandomValues(b);
+    return toHex(b);
+  }
+  function hmacHex(keyStr, msgStr) {
+    let kb = enc.encode(keyStr);
+    if (kb.length > 64) kb = sha256Bytes(kb);
+    const ipad = new Uint8Array(64), opad = new Uint8Array(64);
+    for (let i = 0; i < 64; i++) {
+      const v = i < kb.length ? kb[i] : 0;
+      ipad[i] = v ^ 0x36; opad[i] = v ^ 0x5c;
+    }
+    const mb = enc.encode(msgStr);
+    const inner = new Uint8Array(64 + mb.length);
+    inner.set(ipad); inner.set(mb, 64);
+    const ih = sha256Bytes(inner);
+    const outer = new Uint8Array(96);
+    outer.set(opad); outer.set(ih, 64);
+    return toHex(sha256Bytes(outer));
+  }
+
+  async function getOhpSession(force = false, offset = 0) {
+    if (!force && ohpSession && Date.now() < ohpSession.expMs - 60000) return ohpSession;
+    const cNonce = randHex(16);
+    const ts = Math.floor(Date.now() / 1000) + offset;
+    const proof = hmacHex(OHP_KEY, `OHP-v1|handshake|${ts}|${cNonce}|ocr-web/1`);
+    const resp = await fetch("/v1/handshake", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-OCR-Proof": proof },
+      body: JSON.stringify({ client_nonce: cNonce, ts, client: "ocr-web/1" }),
+    });
+    if (resp.status === 409 && offset === 0) {
+      const err = await resp.json();
+      if (err && typeof err.server_time === "number") {
+        return getOhpSession(true, err.server_time - Math.floor(Date.now() / 1000));
+      }
+    }
+    if (!resp.ok) throw new Error("handshake");
+    const d = await resp.json();
+    const srvOffset = typeof d.server_time === "number" ? d.server_time - Math.floor(Date.now() / 1000) : offset;
+    ohpSession = {
+      ticket: d.ticket,
+      sessionKey: hmacHex(OHP_KEY, `OHP-v1|session|${cNonce}|${d.server_nonce}`),
+      expMs: Date.now() + (d.expires_in || 600) * 1000,
+      offset: srvOffset,
+    };
+    return ohpSession;
+  }
+
+  async function signedFetch(pathWithQuery, method, bodyBytes, contentType) {
+    const key = apiKeyEl.value.trim();
+    if (key) {
+      const hdrs = { "X-API-Key": key };
+      if (contentType) hdrs["Content-Type"] = contentType;
+      return fetch(pathWithQuery, { method, headers: hdrs, body: method === "GET" ? undefined : bodyBytes });
+    }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const sess = await getOhpSession(attempt > 0);
+      const ts = String(Math.floor(Date.now() / 1000) + sess.offset);
+      const nonce = randHex(12);
+      const bodyHash = toHex(sha256Bytes(bodyBytes || new Uint8Array(0)));
+      const sig = hmacHex(sess.sessionKey, `${ts}\n${nonce}\n${method.toUpperCase()}\n${pathWithQuery}\n${bodyHash}`);
+      const hdrs = {
+        "X-OCR-Ticket": sess.ticket,
+        "X-OCR-Timestamp": ts,
+        "X-OCR-Nonce": nonce,
+        "X-OCR-Signature": sig,
+      };
+      if (contentType) hdrs["Content-Type"] = contentType;
+      const resp = await fetch(pathWithQuery, { method, headers: hdrs, body: method === "GET" ? undefined : bodyBytes });
+      if (resp.status === 401 && attempt === 0) { ohpSession = null; continue; }
+      return resp;
+    }
+    throw new Error("auth");
+  }
 
   const savedKey = localStorage.getItem("ocr_api_key") || "";
   if (savedKey) {
@@ -339,7 +477,7 @@
       const data = await resp.json();
       baseState = data.model_loaded ? { text: "已就绪", kind: "ok" } : { text: "待机", kind: "" };
       setStatus(baseState.text, baseState.kind);
-      const modResp = await fetch("/v1/models", { headers: authHeaders() });
+      const modResp = await signedFetch("/v1/models", "GET", new Uint8Array(0), "");
       if (modResp.status === 401) {
         apiKeyEl.hidden = false;
       }
@@ -394,16 +532,10 @@
     runBtn.disabled = true;
     setStatus("识别中", "busy");
 
-    const fd = new FormData();
-    fd.append("file", currentFile);
-    fd.append("model", currentModel);
-
     try {
-      const resp = await fetch("/v1/ocr", {
-        method: "POST",
-        headers: authHeaders(),
-        body: fd,
-      });
+      const rawBytes = new Uint8Array(await currentFile.arrayBuffer());
+      const path = `/v1/ocr?model=${encodeURIComponent(currentModel)}`;
+      const resp = await signedFetch(path, "POST", rawBytes, currentFile.type || "application/octet-stream");
       if (resp.status === 401) {
         apiKeyEl.hidden = false;
         apiKeyEl.focus();

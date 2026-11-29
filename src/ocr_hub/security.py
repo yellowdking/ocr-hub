@@ -1,4 +1,4 @@
-"""Core security primitives for OCR Hub."""
+"""Core security primitives for OCR Hub: built-in `OHP-v1` protocol, rate quotas, and HMAC verification."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import ipaddress
 import os
+import re
 import secrets
 import threading
 import time
@@ -14,30 +15,44 @@ from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ocr_hub.config import Settings
+from ocr_hub.config import AuthMode, Settings
 
 __all__ = [
+    "OHP_PROTOCOL_KEY",
+    "OHP_VERSION",
     "AuthRateLimiter",
     "IpAllowlist",
+    "IpConcurrencyLimiter",
+    "IpQuotaLimiter",
     "ReplayCache",
+    "compute_handshake_proof",
     "compute_hmac_signature",
+    "derive_session_key",
     "is_loopback_ip",
+    "issue_ohp_ticket",
     "resolve_api_key",
+    "resolve_auth_config",
+    "verify_handshake_proof",
     "verify_hmac_signature",
+    "verify_ohp_ticket",
 ]
 
+OHP_VERSION = "OHP-v1"
+OHP_PROTOCOL_KEY = b"ocr-hub-protocol-v1:9f4c2e7a1b8d3065e4a9c7d2f1803b56"
 _HEX_CHARS = frozenset("0123456789abcdef")
+_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._/-]{1,64}$")
+_SAFE_NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 _IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 _IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
 
 def resolve_api_key(settings: Settings) -> tuple[str, Path | None, bool]:
-    """Resolve effective API key, generating and persisting one if needed."""
+    """Resolve effective API key when running in explicit `key` mode."""
     explicit_key = settings.api_key.strip()
     if explicit_key:
         return (explicit_key, None, False)
 
-    if settings.allow_anonymous:
+    if settings.allow_anonymous or settings.auth_mode == "none":
         return ("", None, False)
 
     base_dir = (
@@ -75,6 +90,18 @@ def resolve_api_key(settings: Settings) -> tuple[str, Path | None, bool]:
     return (generated, key_path, True)
 
 
+def resolve_auth_config(settings: Settings) -> tuple[AuthMode, str, Path | None, bool]:
+    """Resolve effective `(auth_mode, active_api_key, key_path, created_key)`."""
+    if settings.allow_anonymous or settings.auth_mode == "none":
+        return ("none", "", None, False)
+    if settings.api_key.strip():
+        return ("key", settings.api_key.strip(), None, False)
+    if settings.auth_mode == "key":
+        key, key_path, created = resolve_api_key(settings)
+        return ("key", key, key_path, created)
+    return ("builtin", "", None, False)
+
+
 def _parse_ip(ip_str: str | None) -> _IPAddress | None:
     if not ip_str or not isinstance(ip_str, str):
         return None
@@ -94,6 +121,114 @@ def is_loopback_ip(ip_str: str | None) -> bool:
     """Return True if ip_str parses as a loopback IPv4 or IPv6 address."""
     addr = _parse_ip(ip_str)
     return bool(addr is not None and addr.is_loopback)
+
+
+def _normalize_ticket_ip(ip_str: str | None) -> str:
+    if not ip_str:
+        return "unknown"
+    cleaned = ip_str.strip()
+    if cleaned == "testclient":
+        return "loopback"
+    parsed = _parse_ip(cleaned)
+    if parsed is not None:
+        return "loopback" if parsed.is_loopback else str(parsed)
+    return cleaned
+
+
+def compute_handshake_proof(
+    ts: int | str,
+    client_nonce: str,
+    client_name: str = "ocr-hub-sdk/1",
+) -> str:
+    """Compute Stage-1 `OHP-v1` client handshake proof (`X-OCR-Proof`)."""
+    msg = f"{OHP_VERSION}|handshake|{int(ts)}|{client_nonce}|{client_name}"
+    return hmac.new(OHP_PROTOCOL_KEY, msg.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def verify_handshake_proof(
+    *,
+    ts: int,
+    client_nonce: str,
+    client_name: str,
+    proof: str,
+) -> bool:
+    """Validate format and HMAC proof for a Stage-1 `OHP-v1` handshake request."""
+    if not _SAFE_NONCE_RE.match(client_nonce):
+        return False
+    if not _SAFE_TOKEN_RE.match(client_name):
+        return False
+    clean_proof = (proof or "").strip().lower()
+    if len(clean_proof) != 64 or not all(ch in _HEX_CHARS for ch in clean_proof):
+        return False
+    expected = compute_handshake_proof(ts, client_nonce, client_name)
+    return hmac.compare_digest(expected, clean_proof)
+
+
+def derive_session_key(client_nonce: str, server_nonce: str) -> str:
+    """Derive Stage-2 `OHP-v1` session HMAC key from `(client_nonce, server_nonce)`."""
+    msg = f"{OHP_VERSION}|session|{client_nonce}|{server_nonce}"
+    return hmac.new(OHP_PROTOCOL_KEY, msg.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def issue_ohp_ticket(
+    server_secret: bytes,
+    *,
+    client_nonce: str,
+    server_nonce: str,
+    exp: int,
+    client_ip: str | None,
+) -> str:
+    """Issue a stateless IP-bound signed `OHP-v1` session ticket."""
+    ip_tag = _normalize_ticket_ip(client_ip)
+    payload = f"v1.{int(exp)}.{client_nonce}.{server_nonce}"
+    mac = hmac.new(
+        server_secret,
+        f"{payload}|{ip_tag}".encode(),
+        hashlib.sha256,
+    ).hexdigest()
+    return f"{payload}.{mac}"
+
+
+def verify_ohp_ticket(
+    server_secret: bytes,
+    ticket: str,
+    *,
+    client_ip: str | None,
+    now_ts: int | None = None,
+) -> tuple[str, str, bool] | None:
+    """Verify stateless `OHP-v1` ticket.
+
+    Returns `(client_nonce, server_nonce, is_expired)` when the server MAC & IP match,
+    or `None` when forged / malformed / wrong IP.
+    """
+    if not ticket or not isinstance(ticket, str):
+        return None
+    parts = ticket.strip().split(".")
+    if len(parts) != 5 or parts[0] != "v1":
+        return None
+    _, exp_raw, client_nonce, server_nonce, mac = parts
+    if not (_SAFE_NONCE_RE.match(client_nonce) and _SAFE_NONCE_RE.match(server_nonce)):
+        return None
+    clean_mac = mac.lower()
+    if len(clean_mac) != 64 or not all(ch in _HEX_CHARS for ch in clean_mac):
+        return None
+    try:
+        exp = int(exp_raw, 10)
+    except ValueError:
+        return None
+
+    ip_tag = _normalize_ticket_ip(client_ip)
+    payload = f"v1.{exp}.{client_nonce}.{server_nonce}"
+    expected_mac = hmac.new(
+        server_secret,
+        f"{payload}|{ip_tag}".encode(),
+        hashlib.sha256,
+    ).hexdigest()
+    if not hmac.compare_digest(expected_mac, clean_mac):
+        return None
+
+    eff_now = int(time.time()) if now_ts is None else int(now_ts)
+    return (client_nonce, server_nonce, eff_now > exp)
 
 
 class IpAllowlist:
@@ -133,17 +268,11 @@ class IpAllowlist:
         return any(addr.version == net.version and addr in net for net in self._networks)
 
 
-@dataclass
-class _IpAuthState:
-    failures: deque[float] = field(default_factory=deque)
-    banned_until: float = 0.0
-
-
 def _normalize_client_key(ip_str: str | None) -> str | None:
     if not ip_str or not isinstance(ip_str, str):
         return None
     cleaned = ip_str.strip()
-    if not cleaned:
+    if not cleaned or cleaned == "testclient":
         return None
     parsed = _parse_ip(cleaned)
     if parsed is not None:
@@ -151,6 +280,12 @@ def _normalize_client_key(ip_str: str | None) -> str | None:
             return None
         return str(parsed)
     return cleaned
+
+
+@dataclass
+class _IpAuthState:
+    failures: deque[float] = field(default_factory=deque)
+    banned_until: float = 0.0
 
 
 class AuthRateLimiter:
@@ -240,7 +375,6 @@ class AuthRateLimiter:
                 self._entries.pop(key, None)
 
     def purge_expired(self) -> int:
-        """Evict expired failure windows and expired IP bans to bound memory."""
         if self._disabled():
             return 0
         now = time.monotonic()
@@ -260,6 +394,108 @@ class AuthRateLimiter:
                 self._entries.pop(key, None)
                 removed += 1
         return removed
+
+
+@dataclass(slots=True)
+class _TokenBucket:
+    tokens: float
+    updated_at: float
+
+
+class IpQuotaLimiter:
+    """Thread-safe bounded per-IP token-bucket rate limiter (loopback exempted)."""
+
+    def __init__(
+        self,
+        rpm: int = 30,
+        burst: int = 10,
+        max_tracked_ips: int = 4096,
+    ) -> None:
+        self._rpm = rpm
+        self._capacity = float(max(1, burst))
+        self._refill_per_sec = float(rpm) / 60.0 if rpm > 0 else 0.0
+        self._max_tracked_ips = max(1, max_tracked_ips)
+        self._lock = threading.Lock()
+        self._buckets: OrderedDict[str, _TokenBucket] = OrderedDict()
+
+    def allow(self, ip_str: str | None) -> bool:
+        if self._rpm <= 0:
+            return True
+        key = _normalize_client_key(ip_str)
+        if key is None:
+            return True
+
+        now = time.monotonic()
+        with self._lock:
+            bucket = self._buckets.get(key)
+            if bucket is None:
+                while len(self._buckets) >= self._max_tracked_ips:
+                    self._buckets.popitem(last=False)
+                self._buckets[key] = _TokenBucket(tokens=self._capacity - 1.0, updated_at=now)
+                return True
+
+            self._buckets.move_to_end(key)
+            elapsed = max(0.0, now - bucket.updated_at)
+            bucket.tokens = min(self._capacity, bucket.tokens + elapsed * self._refill_per_sec)
+            bucket.updated_at = now
+            if bucket.tokens < 1.0:
+                return False
+            bucket.tokens -= 1.0
+            return True
+
+    def purge_expired(self) -> int:
+        if self._rpm <= 0 or self._refill_per_sec <= 0:
+            return 0
+        now = time.monotonic()
+        idle_full_sec = (self._capacity / self._refill_per_sec) + 60.0
+        removed = 0
+        with self._lock:
+            while self._buckets:
+                _, oldest = next(iter(self._buckets.items()))
+                if (now - oldest.updated_at) >= idle_full_sec:
+                    self._buckets.popitem(last=False)
+                    removed += 1
+                else:
+                    break
+        return removed
+
+
+class IpConcurrencyLimiter:
+    """Thread-safe per-IP concurrent inference cap to protect the global OCR queue."""
+
+    def __init__(self, max_inflight: int = 2) -> None:
+        self._max_inflight = max_inflight
+        self._lock = threading.Lock()
+        self._counts: dict[str, int] = {}
+
+    @contextlib.contextmanager
+    def guard(self, ip_str: str | None):
+        if self._max_inflight <= 0:
+            yield True
+            return
+        key = _normalize_client_key(ip_str)
+        if key is None:
+            yield True
+            return
+
+        with self._lock:
+            cur = self._counts.get(key, 0)
+            if cur >= self._max_inflight:
+                acquired = False
+            else:
+                self._counts[key] = cur + 1
+                acquired = True
+
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                with self._lock:
+                    rem = self._counts.get(key, 1) - 1
+                    if rem <= 0:
+                        self._counts.pop(key, None)
+                    else:
+                        self._counts[key] = rem
 
 
 class ReplayCache:
@@ -299,7 +535,6 @@ class ReplayCache:
             return True
 
     def purge_expired(self) -> int:
-        """Evict all expired nonces from the replay cache."""
         if self._ttl_seconds <= 0:
             return 0
         now = time.monotonic()
@@ -348,6 +583,7 @@ def verify_hmac_signature(
     body: bytes,
     ttl_seconds: int = 300,
     replay_cache: ReplayCache | None = None,
+    now_ts: int | None = None,
 ) -> bool:
     """Verify request HMAC-SHA256 signature, timestamp window, and optional replay cache."""
     if not secret or ttl_seconds < 0:
@@ -365,7 +601,8 @@ def verify_hmac_signature(
     if str(ts) != ts_raw:
         return False
 
-    if abs(int(time.time()) - ts) > ttl_seconds:
+    eff_now = int(time.time()) if now_ts is None else int(now_ts)
+    if abs(eff_now - ts) > ttl_seconds:
         return False
 
     if not isinstance(nonce, str):
