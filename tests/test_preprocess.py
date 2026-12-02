@@ -135,8 +135,9 @@ def test_small_image_upscale_and_map_back() -> None:
 def test_oversized_image_downscale_and_no_preprocess_mode() -> None:
     large = Image.new("RGB", (1000, 500), (255, 255, 255))
     prep = prepare_pil_image(large, preprocess=True, max_image_side=500)
-    assert prep.scale_x == pytest.approx(0.5)
-    assert prep.scale_y == pytest.approx(0.5)
+    assert prep.scale_x == pytest.approx(0.468)
+    assert prep.scale_y == pytest.approx(0.468)
+    assert max(prep.image.shape[:2]) <= 500
 
     raw_prep = prepare_pil_image(large, preprocess=False, max_image_side=500)
     assert raw_prep.pad_left == 0
@@ -176,4 +177,4 @@ def test_reading_order_sorting_and_line_grouping() -> None:
         "Row2-Left",
         "Row2-Right",
     ]
-    assert joined == "Row1-Left Row1-Right\nRow2-Left Row2-Right"
+    assert joined == "Row1-Left  Row1-Right\nRow2-Left  Row2-Right"

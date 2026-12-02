@@ -14,11 +14,15 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from ocr_hub.schemas import LineResult
 
 __all__ = [
+    "DEFAULT_PADDING_PX",
     "InvalidImageError",
     "PreparedImage",
     "decode_image_bytes",
     "group_visual_lines",
+    "join_row_segments",
+    "maybe_invert_dark_mode",
     "pil_to_bgr",
+    "prepare_bgr_image",
     "prepare_image",
     "prepare_pil_image",
     "sniff_supported_magic",
@@ -30,6 +34,8 @@ __all__ = [
 DEFAULT_PADDING_PX = 16
 MIN_TARGET_HEIGHT_PX = 48
 MAX_UPSCALE_FACTOR = 2.0
+_SKEW_MIN_RAD = math.radians(0.75)
+_SKEW_MAX_RAD = math.radians(20.0)
 
 
 class InvalidImageError(ValueError):
@@ -207,17 +213,42 @@ def validate_and_crop_roi(
     return cropped, x, y
 
 
-def prepare_pil_image(
-    img: Image.Image,
+def maybe_invert_dark_mode(bgr: np.ndarray) -> np.ndarray:
+    """Invert opaque dark-background UI screenshots with light text before padding."""
+    if bgr.ndim != 3 or bgr.shape[2] < 3 or bgr.size == 0:
+        return bgr
+
+    # Subsample large images slightly? No, vectorized numpy luminance on uint8->float32 is <1.5ms.
+    luma = (
+        0.114 * bgr[:, :, 0].astype(np.float32)
+        + 0.587 * bgr[:, :, 1].astype(np.float32)
+        + 0.299 * bgr[:, :, 2].astype(np.float32)
+    )
+    median_luma = float(np.median(luma))
+    if median_luma >= 75.0:
+        return bgr
+
+    p98_luma = float(np.percentile(luma, 98))
+    if (p98_luma - median_luma) <= 65.0:
+        return bgr
+
+    dark_frac = float(np.mean(luma < 90.0))
+    if dark_frac < 0.55:
+        return bgr
+
+    return np.ascontiguousarray(255 - bgr)
+
+
+def prepare_bgr_image(
+    bgr: np.ndarray,
     *,
     roi: Sequence[int] | None = None,
     preprocess: bool = True,
-    max_image_side: int = 4096,
+    max_image_side: int = 3840,
+    invert_dark: bool = True,
 ) -> PreparedImage:
-    """Convert PIL image, crop optional ROI, and apply scaling + white padding when enabled."""
-    bgr = pil_to_bgr(img)
+    """Apply optional ROI crop, dark-mode inversion, max-side clamping, and white padding."""
     orig_h, orig_w = bgr.shape[:2]
-
     cropped, crop_x, crop_y = validate_and_crop_roi(bgr, roi)
     crop_h, crop_w = cropped.shape[:2]
 
@@ -236,26 +267,30 @@ def prepare_pil_image(
             pad_left=0,
         )
 
+    work = maybe_invert_dark_mode(cropped) if invert_dark else cropped
+
+    pad = DEFAULT_PADDING_PX
+    max_padded_side = max(64, int(max_image_side))
+    max_content_side = max(32, max_padded_side - 2 * pad)
+
     scale = 1.0
-    max_side_limit = max(64, int(max_image_side))
     if crop_h < MIN_TARGET_HEIGHT_PX:
         scale = min(MAX_UPSCALE_FACTOR, float(MIN_TARGET_HEIGHT_PX) / float(crop_h))
-    if max(crop_w, crop_h) * scale > max_side_limit:
-        scale = float(max_side_limit) / float(max(crop_w, crop_h))
+    if max(crop_w, crop_h) * scale > max_content_side:
+        scale = float(max_content_side) / float(max(crop_w, crop_h))
 
     if abs(scale - 1.0) > 1e-6:
-        new_w = max(1, round(crop_w * scale))
-        new_h = max(1, round(crop_h * scale))
+        new_w = min(max_content_side, max(1, round(crop_w * scale)))
+        new_h = min(max_content_side, max(1, round(crop_h * scale)))
         interp = cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA
-        resized = cv2.resize(cropped, (new_w, new_h), interpolation=interp)
+        resized = cv2.resize(work, (new_w, new_h), interpolation=interp)
         scale_x = float(new_w) / float(crop_w)
         scale_y = float(new_h) / float(crop_h)
     else:
-        resized = cropped
+        resized = work
         scale_x = 1.0
         scale_y = 1.0
 
-    pad = DEFAULT_PADDING_PX
     padded = cv2.copyMakeBorder(
         resized,
         pad,
@@ -281,12 +316,29 @@ def prepare_pil_image(
     )
 
 
+def prepare_pil_image(
+    img: Image.Image,
+    *,
+    roi: Sequence[int] | None = None,
+    preprocess: bool = True,
+    max_image_side: int = 3840,
+) -> PreparedImage:
+    """Convert PIL image, crop optional ROI, and apply scaling + white padding when enabled."""
+    bgr = pil_to_bgr(img)
+    return prepare_bgr_image(
+        bgr,
+        roi=roi,
+        preprocess=preprocess,
+        max_image_side=max_image_side,
+    )
+
+
 def prepare_image(
     data: bytes,
     *,
     roi: Sequence[int] | None = None,
     preprocess: bool = True,
-    max_image_side: int = 4096,
+    max_image_side: int = 3840,
 ) -> PreparedImage:
     """Decode raw image bytes and run optional ROI crop + OCR preprocessing."""
     rgb = decode_image_bytes(data)
@@ -298,32 +350,116 @@ def prepare_image(
     )
 
 
-def _box_span(line: LineResult) -> tuple[float, float, float, float]:
-    """Return (x_left, y_top, y_bottom, height) from a LineResult."""
-    if line.box:
-        xs = [pt[0] for pt in line.box]
-        ys = [pt[1] for pt in line.box]
-        x_left = float(min(xs))
-        y_top = float(min(ys))
-        y_bottom = float(max(ys))
+def _line_corners(line: LineResult) -> list[tuple[float, float]]:
+    if line.box and len(line.box) >= 4:
+        return [(float(pt[0]), float(pt[1])) for pt in line.box[:4]]
+    x, y, w, h = (float(line.rect[0]), float(line.rect[1]), float(line.rect[2]), float(line.rect[3]))
+    return [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
+
+
+def _estimate_skew_theta(lines: Sequence[LineResult]) -> float:
+    """Estimate document skew angle (radians) from wide text boxes."""
+    angles: list[float] = []
+    for item in lines:
+        if not item.box or len(item.box) < 4:
+            continue
+        p0, p1, _, p3 = item.box[:4]
+        dx = float(p1[0]) - float(p0[0])
+        dy = float(p1[1]) - float(p0[1])
+        edge_w = math.hypot(dx, dy)
+        edge_h = max(1e-6, math.hypot(float(p3[0]) - float(p0[0]), float(p3[1]) - float(p0[1])))
+        if edge_w < 2.0 * edge_h:
+            continue
+        theta = math.atan2(dy, dx)
+        if abs(theta) <= _SKEW_MAX_RAD:
+            angles.append(theta)
+
+    if len(angles) < 2:
+        return 0.0
+    med = float(np.median(angles))
+    return med if abs(med) >= _SKEW_MIN_RAD else 0.0
+
+
+def _projected_span(line: LineResult, theta: float) -> tuple[float, float, float, float, float]:
+    """Return (x_left, x_right, y_top, y_bottom, height) in -theta-deskewed frame."""
+    corners = _line_corners(line)
+    if abs(theta) >= _SKEW_MIN_RAD:
+        cos_t = math.cos(-theta)
+        sin_t = math.sin(-theta)
+        pts = [(x * cos_t - y * sin_t, x * sin_t + y * cos_t) for x, y in corners]
     else:
-        x_left = float(line.rect[0])
-        y_top = float(line.rect[1])
-        y_bottom = float(line.rect[1] + line.rect[3])
-    return x_left, y_top, y_bottom, max(1e-6, y_bottom - y_top)
+        pts = corners
+
+    xs = [pt[0] for pt in pts]
+    ys = [pt[1] for pt in pts]
+    x_left = min(xs)
+    x_right = max(xs)
+    y_top = min(ys)
+    y_bottom = max(ys)
+    return x_left, x_right, y_top, y_bottom, max(1e-6, y_bottom - y_top)
+
+
+def _is_cjk_or_fullwidth(ch: str) -> bool:
+    code = ord(ch)
+    return (
+        0x3000 <= code <= 0x303F  # CJK symbols and punctuation
+        or 0x3040 <= code <= 0x30FF  # Hiragana / Katakana
+        or 0x3400 <= code <= 0x4DBF  # CJK Ext A
+        or 0x4E00 <= code <= 0x9FFF  # CJK Unified Ideographs
+        or 0xAC00 <= code <= 0xD7AF  # Hangul Syllables
+        or 0xF900 <= code <= 0xFAFF  # CJK Compatibility Ideographs
+        or 0xFF00 <= code <= 0xFFEF  # Halfwidth & Fullwidth Forms
+        or 0x20000 <= code <= 0x2EBEF  # CJK Ext B+
+        or code in (0x2014, 0x2026)
+    )
+
+
+def join_row_segments(row: Sequence[LineResult], *, skew_theta: float | None = None) -> str:
+    """Join sorted intra-row segments using CJK-aware horizontal gap heuristics."""
+    if not row:
+        return ""
+    if len(row) == 1:
+        return row[0].text
+
+    theta = _estimate_skew_theta(row) if skew_theta is None else float(skew_theta)
+    spans = [_projected_span(seg, theta) for seg in row]
+    median_h = max(1.0, float(np.median([s[4] for s in spans])))
+
+    parts = [row[0].text]
+    for idx in range(1, len(row)):
+        prev_txt = row[idx - 1].text
+        curr_txt = row[idx].text
+        if not prev_txt or not curr_txt:
+            parts.append(curr_txt)
+            continue
+
+        prev_right = spans[idx - 1][1]
+        curr_left = spans[idx][0]
+        gap = curr_left - prev_right
+
+        if gap >= 1.8 * median_h:
+            sep = "  "
+        elif _is_cjk_or_fullwidth(prev_txt[-1]) or _is_cjk_or_fullwidth(curr_txt[0]):
+            sep = "" if gap < 1.1 * median_h else " "
+        else:
+            sep = "" if gap < -0.15 * median_h else " "
+
+        parts.append(sep + curr_txt)
+    return "".join(parts)
 
 
 def group_visual_lines(lines: Sequence[LineResult]) -> list[list[LineResult]]:
-    """Group LineResults into visual horizontal rows (>50% vertical overlap of min height)."""
+    """Group LineResults into visual horizontal rows (>50% vertical overlap in deskewed frame)."""
     if not lines:
         return []
 
-    indexed = [(item, *_box_span(item)) for item in lines]
-    # Sort initially by vertical center, then left x
-    indexed.sort(key=lambda t: (0.5 * (t[2] + t[3]), t[1]))
+    theta = _estimate_skew_theta(lines)
+    indexed = [(item, *_projected_span(item, theta)) for item in lines]
+    # Sort initially by projected vertical center, then projected left x
+    indexed.sort(key=lambda t: (0.5 * (t[3] + t[4]), t[1]))
 
     groups: list[dict[str, object]] = []
-    for item, x_left, y_top, y_bottom, height in indexed:
+    for item, x_left, _x_right, y_top, y_bottom, height in indexed:
         best_idx = -1
         best_ratio = 0.0
         for idx, grp in enumerate(groups):
@@ -353,7 +489,6 @@ def group_visual_lines(lines: Sequence[LineResult]) -> list[list[LineResult]]:
                 }
             )
 
-    # Sort visual lines top-to-bottom, and segments left-to-right within each line
     groups.sort(key=lambda g: float(g["y_top"]))
     result: list[list[LineResult]] = []
     for grp in groups:
@@ -369,8 +504,9 @@ def sort_reading_order(lines: Sequence[LineResult]) -> list[LineResult]:
 
 
 def sort_lines_reading_order(lines: Sequence[LineResult]) -> tuple[list[LineResult], str]:
-    """Sort LineResults in reading order and build joined page text."""
+    """Sort LineResults in reading order and build CJK-aware joined page text."""
+    theta = _estimate_skew_theta(lines)
     grouped = group_visual_lines(lines)
     ordered = [seg for row in grouped for seg in row]
-    text = "\n".join(" ".join(seg.text for seg in row) for row in grouped)
+    text = "\n".join(join_row_segments(row, skew_theta=theta) for row in grouped)
     return ordered, text

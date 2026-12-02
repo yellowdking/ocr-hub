@@ -43,6 +43,10 @@ print(text)
 # 识别内存图片字节并获取带坐标的完整 JSON
 result = ocr.recognize_bytes(open("sample.png", "rb").read(), fmt="json")
 print(result["text"], result["meta"])
+
+# 表格与版面识别（输出 Markdown）
+md = ocr.recognize_bytes(open("table.png", "rb").read(), fmt="markdown")
+print(md)
 ```
 
 ### 2. 命令行直接调用（`ocr-hub run`）
@@ -51,9 +55,18 @@ print(result["text"], result["meta"])
 # 只填远程 IP 和端口即可识别
 ocr-hub run ./sample.png --host 127.0.0.1 --port 18620
 
-# 输出完整坐标 JSON
+# 输出完整坐标 JSON 或 Markdown 表格
 ocr-hub run ./sample.png --host 127.0.0.1 --port 18620 --json
+ocr-hub run ./table.png --host 127.0.0.1 --port 18620 --format markdown
 ```
+
+## 识别增强特性（`v0.5.0`）
+
+- **自动方向矫正**：自动检测 `0° / 90° / 180° / 270°` 旋转页面并还原坐标与阅读顺序。
+- **超长截图切片**：超长竖图/横图自动滑窗切片识别并去重拼接，避免压缩失真。
+- **混合 PDF 解析**：数字 PDF 直提原生文字层，扫描页自动回退至 `300 DPI` 高清识别。
+- **表格与版面 Markdown**：`POST /v1/ocr?format=markdown` 自动识别表格结构并输出 Markdown 管道表格。
+- **预置全量模型**：Docker 镜像构建阶段已预载 `fast`、`accurate` 及方向/版面/表格模型权重。
 
 ### 3. 第三方闭源软件桥接（ShareX / Pot / Bob / Cherry Studio）
 
@@ -124,6 +137,12 @@ ocr-hub proxy --remote <VPS_IP>:18620 --listen 127.0.0.1:18621
 | `OCR_MAX_CONCURRENCY` | `2` | 全局最大并发推理数 |
 | `OCR_MAX_QUEUE` | `16` | 最大排队请求数（超出返回 HTTP `429`） |
 | `OCR_MAX_UPLOAD_MB` | `15` | 单文件最大体积（MB，超出返回 HTTP `413`） |
+| `OCR_MAX_IMAGE_SIDE` | `3840` | 输入图像最长边上限（像素） |
+| `OCR_AUTO_ORIENT` | `true` | 是否自动矫正 `90° / 180° / 270°` 页面方向 |
+| `OCR_ENABLE_SLICE` | `true` | 是否对超长截图启用滑窗切片识别 |
+| `OCR_PDF_NATIVE_TEXT` | `true` | 是否优先提取数字 PDF 原生文字层 |
+| `OCR_PDF_DPI` | `300` | PDF 扫描页栅格化 DPI |
+| `OCR_BUILTIN_MODEL_DIR` | `""` | 镜像预置模型目录（挂载外部卷时作为只读兜底） |
 
 ## 许可证
 

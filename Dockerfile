@@ -9,7 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libxcb1 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --uid 10001 --create-home --shell /usr/sbin/nologin ocrhub \
-    && install -d -o ocrhub -g ocrhub /app /opt/ocr-hub/models /data/models
+    && install -d -o ocrhub -g ocrhub /app /opt/ocr-hub/models /opt/ocr-hub/builtin_models /data/models
 
 WORKDIR /app
 
@@ -21,7 +21,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PATH="/app/.venv/bin:$PATH" \
     OCR_HOST=0.0.0.0 \
     OCR_PORT=18620 \
-    OCR_MODEL_DIR=/opt/ocr-hub/models
+    OCR_MODEL_DIR=/opt/ocr-hub/models \
+    OCR_BUILTIN_MODEL_DIR=/opt/ocr-hub/builtin_models
 
 COPY --chown=ocrhub:ocrhub pyproject.toml README.md LICENSE ./
 COPY --chown=ocrhub:ocrhub src ./src
@@ -30,7 +31,7 @@ USER ocrhub
 
 RUN uv venv --python /usr/local/bin/python3 /app/.venv \
     && uv pip install --python /app/.venv/bin/python --no-cache . \
-    && ocr-hub preload --model fast \
+    && OCR_MODEL_DIR=/opt/ocr-hub/builtin_models ocr-hub preload --model all \
     && rm -rf /home/ocrhub/.cache
 
 EXPOSE 18620

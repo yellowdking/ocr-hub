@@ -17,6 +17,7 @@ services:
       OCR_MAX_CONCURRENCY: "1"
       OCR_MAX_QUEUE: "16"
       OCR_MAX_UPLOAD_MB: "15"
+      OCR_MAX_IMAGE_SIDE: "3840"
       OCR_RATE_LIMIT_RPM: "30"
       OCR_WEB_UI: "false"
       OCR_ENABLE_DOCS: "false"
@@ -26,7 +27,7 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    mem_limit: 1g
+    mem_limit: 1350m
     pids_limit: 128
     restart: unless-stopped
 

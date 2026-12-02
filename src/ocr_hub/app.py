@@ -7,6 +7,7 @@ import base64
 import binascii
 import contextlib
 import hmac
+import inspect
 import json
 import re
 import secrets
@@ -27,6 +28,7 @@ from pydantic import ValidationError
 from ocr_hub import __version__
 from ocr_hub.config import ModelTier, Settings, get_settings
 from ocr_hub.manager import InvalidImageError, OcrManager, QueueFullError
+from ocr_hub.preprocess import sort_lines_reading_order
 from ocr_hub.schemas import (
     BatchItemResult,
     BatchJsonRequest,
@@ -215,10 +217,21 @@ def _format_markdown(result: OcrResponse) -> str:
         by_page.setdefault(line.page, []).append(line)
     sections: list[str] = []
     for page_no in sorted(by_page):
-        page_text = "\n".join(item.text for item in by_page[page_no]).strip()
-        if page_text:
-            sections.append(page_text)
+        _, page_text = sort_lines_reading_order(by_page[page_no])
+        cleaned = page_text.strip()
+        if cleaned:
+            sections.append(cleaned)
     return "\n\n---\n\n".join(sections)
+
+
+def _supports_format_markdown(mgr: OcrManager) -> bool:
+    try:
+        params = inspect.signature(mgr.recognize_bytes).parameters
+    except (TypeError, ValueError):
+        return False
+    return "format_markdown" in params or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
 
 
 def _extract_images_from_content(content: Any) -> list[str]:
@@ -267,8 +280,7 @@ def _extract_vision_images(messages: list[dict[str, Any]]) -> list[str]:
 
     all_imgs: list[str] = []
     for msg in messages:
-        all_imgs.extend(_extract_images_from_content(msg.get("content"))
-    )
+        all_imgs.extend(_extract_images_from_content(msg.get("content")))
     return all_imgs
 
 
@@ -758,25 +770,33 @@ def create_app(
             if not data:
                 raise InvalidImageError("空请求体")
 
+        out_mode = _resolve_output_mode(eff_format, request.headers.get("accept", ""))
+        rec_kwargs: dict[str, Any] = {
+            "model": eff_model,
+            "roi": eff_roi,
+            "sort": eff_sort,
+            "preprocess": eff_preprocess,
+            "min_score": eff_min_score,
+        }
+        if _supports_format_markdown(mgr):
+            rec_kwargs["format_markdown"] = out_mode == "markdown"
+
         client_ip = _get_client_ip(request)
         with ip_concurrency_limiter.guard(client_ip) as allowed_slot:
             if not allowed_slot:
                 raise HTTPException(status_code=429, detail="并发请求过多")
-            result = await mgr.recognize_bytes(
-                data,
-                model=eff_model,
-                roi=eff_roi,
-                sort=eff_sort,
-                preprocess=eff_preprocess,
-                min_score=eff_min_score,
-            )
+            result = await mgr.recognize_bytes(data, **rec_kwargs)
 
-        out_mode = _resolve_output_mode(eff_format, request.headers.get("accept", ""))
         if out_mode == "text":
             return PlainTextResponse(content=result.text)
         if out_mode == "markdown":
+            md_content = (
+                result.markdown
+                if isinstance(getattr(result, "markdown", None), str) and result.markdown
+                else _format_markdown(result)
+            )
             return PlainTextResponse(
-                content=_format_markdown(result),
+                content=md_content,
                 media_type="text/markdown; charset=utf-8",
             )
         return result

@@ -56,6 +56,7 @@ class OcrResponse(BaseModel):
     text: str
     lines: list[LineResult]
     meta: OcrMeta
+    markdown: str | None = Field(default=None, exclude=True)
 
 
 class OcrJsonRequest(BaseModel):

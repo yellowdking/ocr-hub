@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import json
 import sys
 from collections.abc import Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 from ocr_hub.client import DEFAULT_OCR_PORT, OcrClient, OcrClientError, parse_endpoint
 from ocr_hub.config import ModelTier, Settings, get_settings
@@ -31,10 +33,11 @@ def _build_parser(settings: Settings) -> argparse.ArgumentParser:
     preload_p = subparsers.add_parser("preload", help="预载模型")
     preload_p.add_argument(
         "--model",
-        choices=["fast", "accurate"],
+        choices=["fast", "accurate", "all"],
         default=settings.default_model,
         help="模型档位",
     )
+    preload_p.add_argument("--all", action="store_true", help="预载全部模型")
 
     run_p = subparsers.add_parser("run", help="识别文件")
     run_p.add_argument("path", help="文件路径")
@@ -49,6 +52,12 @@ def _build_parser(settings: Settings) -> argparse.ArgumentParser:
     )
     run_p.add_argument("--api-key", default="", help="可选私有密钥")
     run_p.add_argument("--sign", action="store_true", help="兼容保留参数")
+    run_p.add_argument(
+        "--format",
+        choices=["text", "json", "markdown"],
+        default="text",
+        help="输出格式",
+    )
     run_p.add_argument("--json", dest="as_json", action="store_true", help="输出 JSON")
 
     proxy_p = subparsers.add_parser("proxy", help="本地回环免签桥接代理")
@@ -64,14 +73,34 @@ async def _run_local_ocr(
     *,
     settings: Settings,
     model: ModelTier | None,
-) -> dict:
+    format_markdown: bool = False,
+) -> tuple[dict[str, Any], str | None]:
     from ocr_hub.manager import OcrManager
 
     mgr = OcrManager(settings)
     await mgr.start()
     try:
-        result = await mgr.recognize_bytes(data, model=model)
-        return result.model_dump()
+        rec_kwargs: dict[str, Any] = {"model": model}
+        try:
+            params = inspect.signature(mgr.recognize_bytes).parameters
+            if "format_markdown" in params or any(
+                param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+            ):
+                rec_kwargs["format_markdown"] = format_markdown
+        except (TypeError, ValueError):
+            pass
+
+        result = await mgr.recognize_bytes(data, **rec_kwargs)
+        md_text: str | None = None
+        if format_markdown:
+            from ocr_hub.app import _format_markdown
+
+            md_text = (
+                result.markdown
+                if isinstance(getattr(result, "markdown", None), str) and result.markdown
+                else _format_markdown(result)
+            )
+        return result.model_dump(), md_text
     finally:
         await mgr.stop()
 
@@ -180,7 +209,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "preload":
         from ocr_hub.manager import preload_model
 
-        preload_model(args.model, settings.model_dir)
+        target = "all" if args.all else args.model
+        preload_model(target, settings.model_dir)
         return 0
 
     if args.command == "proxy":
@@ -202,11 +232,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise SystemExit(1)
 
         data = file_path.read_bytes()
+        eff_fmt = "json" if args.as_json else args.format
         explicit_remote = bool(args.host or args.api_key or args.sign)
         target_host = args.url or args.host or "127.0.0.1"
         effective_key = args.api_key.strip() or settings.api_key.strip()
 
-        payload: dict | None = None
+        payload: dict[str, Any] | None = None
+        md_output: str | None = None
         try:
             scheme, host_clean, port_clean, _ = parse_endpoint(target_host, args.port)
             client = OcrClient(
@@ -219,11 +251,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = client.recognize_bytes(
                 data,
                 mime="application/pdf" if data.startswith(b"%PDF-") else "application/octet-stream",
-                fmt="json",
+                fmt="markdown" if eff_fmt == "markdown" else "json",
                 model=args.model,
             )
-            assert isinstance(res, dict)
-            payload = res
+            if eff_fmt == "markdown":
+                md_output = res if isinstance(res, str) else str(res.get("text", ""))
+            else:
+                assert isinstance(res, dict)
+                payload = res
         except OcrClientError as exc:
             if explicit_remote or exc.status_code in (401, 403, 413, 429):
                 print(str(exc), file=sys.stderr)
@@ -233,19 +268,26 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(str(exc), file=sys.stderr)
                 raise SystemExit(1) from exc
 
-        if payload is None:
+        if payload is None and md_output is None:
             try:
-                payload = asyncio.run(
-                    _run_local_ocr(data, settings=settings, model=args.model)
+                payload, md_output = asyncio.run(
+                    _run_local_ocr(
+                        data,
+                        settings=settings,
+                        model=args.model,
+                        format_markdown=(eff_fmt == "markdown"),
+                    )
                 )
             except Exception as exc:
                 print(str(exc), file=sys.stderr)
                 raise SystemExit(1) from exc
 
-        if args.as_json:
+        if eff_fmt == "json":
             print(json.dumps(payload, ensure_ascii=False, indent=2))
+        elif eff_fmt == "markdown":
+            print(md_output or "")
         else:
-            print(payload.get("text", ""))
+            print((payload or {}).get("text", ""))
         return 0
 
     return 0

@@ -105,6 +105,25 @@ jobs:
           echo "Zero-key CLI recognized: ${recognized}"
           printf '%s\n' "${recognized}" | grep -qi "OCR"
 
+          # Assert POST /v1/ocr?format=markdown returns HTTP 200 and expected text
+          md_out=$(docker exec ocr-hub-test ocr-hub run /tmp/smoke.png --host 127.0.0.1 --port 18620 --format markdown)
+          echo "Zero-key CLI markdown: ${md_out}"
+          printf '%s\n' "${md_out}" | grep -qi "OCR"
+          docker exec ocr-hub-test python -c "
+          from pathlib import Path
+          from ocr_hub.client import OcrClient
+          client = OcrClient('127.0.0.1', 18620)
+          status, ct, body = client.request_raw(
+              'POST',
+              '/v1/ocr?format=markdown',
+              body=Path('/tmp/smoke.png').read_bytes(),
+              headers={'Content-Type': 'image/png', 'Accept': 'text/markdown'},
+          )
+          assert status == 200, status
+          assert 'text/markdown' in ct.lower(), ct
+          assert 'OCR' in body.decode('utf-8'), body
+          "
+
       - name: Cleanup container
         if: always()
         run: docker rm -f ocr-hub-test || true

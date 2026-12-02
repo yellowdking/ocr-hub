@@ -230,6 +230,10 @@ def test_cli_preload_and_run_fallback(
     )
     assert cli_main(["preload", "--model", "fast"]) == 0
     assert called and called[0][0] == "fast"
+    assert cli_main(["preload", "--model", "all"]) == 0
+    assert called[-1][0] == "all"
+    assert cli_main(["preload", "--all"]) == 0
+    assert called[-1][0] == "all"
 
     # CLI run fallback when remote URL is unreachable
     monkeypatch.setattr("ocr_hub.manager.OcrManager", StubOcrManager)
@@ -240,9 +244,20 @@ def test_cli_preload_and_run_fallback(
     out_txt = capsys.readouterr().out.strip()
     assert out_txt == "示例文本 Stub 123"
 
+    assert cli_main(["run", str(img_file), "--url", "http://127.0.0.1:1", "--format", "markdown"]) == 0
+    out_md = capsys.readouterr().out.strip()
+    assert out_md == "示例文本 Stub 123"
+
     assert cli_main(["run", str(img_file), "--url", "http://127.0.0.1:1", "--json"]) == 0
     out_json = json.loads(capsys.readouterr().out)
     assert out_json["text"] == "示例文本 Stub 123"
+
+    assert (
+        cli_main(["run", str(img_file), "--url", "http://127.0.0.1:1", "--format", "markdown", "--json"])
+        == 0
+    )
+    out_override = json.loads(capsys.readouterr().out)
+    assert out_override["text"] == "示例文本 Stub 123"
 
 
 def test_universal_field_aliases_markdown_urlencoded_and_cors() -> None:
@@ -363,3 +378,89 @@ def test_openai_vision_chat_completions_sync_and_stream() -> None:
             },
         )
         assert r_ssrf.status_code == 400
+
+
+def test_markdown_forwarding_and_multipage_fallback() -> None:
+    from ocr_hub.schemas import LineResult, OcrMeta, OcrResponse
+
+    class _MarkdownCapableStub(StubOcrManager):
+        def __init__(self, settings: Settings) -> None:
+            super().__init__(settings)
+            self.format_flags: list[bool] = []
+            self.custom_response: OcrResponse | None = None
+
+        async def recognize_bytes(
+            self,
+            data: bytes,
+            *,
+            model=None,
+            roi=None,
+            sort: bool = True,
+            preprocess: bool = True,
+            min_score: float = 0.5,
+            format_markdown: bool = False,
+        ) -> OcrResponse:
+            self.format_flags.append(format_markdown)
+            if self.custom_response is not None:
+                return self.custom_response
+            resp = await super().recognize_bytes(
+                data,
+                model=model,
+                roi=roi,
+                sort=sort,
+                preprocess=preprocess,
+                min_score=min_score,
+            )
+            if format_markdown:
+                resp.markdown = "| col |\n| --- |\n| val |"
+            return resp
+
+    settings = Settings(allow_anonymous=True)
+    stub = _MarkdownCapableStub(settings)
+    app = create_app(settings=settings, manager=stub)
+    img = make_text_image_bytes(["Table"])
+
+    with TestClient(app) as client:
+        r_md = client.post("/v1/ocr?format=markdown", content=img)
+        assert r_md.status_code == 200
+        assert r_md.headers["content-type"].startswith("text/markdown")
+        assert r_md.text == "| col |\n| --- |\n| val |"
+        assert stub.format_flags[-1] is True
+
+        r_json = client.post("/v1/ocr", content=img)
+        assert r_json.status_code == 200
+        assert "markdown" not in r_json.json()
+        assert stub.format_flags[-1] is False
+
+        # Multi-page fallback when result.markdown is None
+        stub.custom_response = OcrResponse(
+            text="fallback",
+            markdown=None,
+            lines=[
+                LineResult(
+                    text="P2-Right",
+                    score=0.95,
+                    box=[[200, 10], [280, 10], [280, 34], [200, 34]],
+                    rect=[200, 10, 80, 24],
+                    page=2,
+                ),
+                LineResult(
+                    text="P1-Only",
+                    score=0.95,
+                    box=[[10, 10], [100, 10], [100, 34], [10, 34]],
+                    rect=[10, 10, 90, 24],
+                    page=1,
+                ),
+                LineResult(
+                    text="P2-Left",
+                    score=0.95,
+                    box=[[10, 12], [90, 12], [90, 36], [10, 36]],
+                    rect=[10, 12, 80, 24],
+                    page=2,
+                ),
+            ],
+            meta=OcrMeta(model="fast", width=300, height=100, pages=2, elapsed_ms=5.0),
+        )
+        r_fallback = client.post("/v1/ocr", content=img, headers={"Accept": "text/markdown"})
+        assert r_fallback.status_code == 200
+        assert r_fallback.text == "P1-Only\n\n---\n\nP2-Left  P2-Right"

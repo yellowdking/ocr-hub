@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from io import BytesIO
 from pathlib import Path
 
+import pypdfium2 as pdfium
 import pytest
 from PIL import Image, ImageDraw, ImageFont
 
@@ -126,6 +127,65 @@ def make_pdf_bytes(page_lines: Sequence[Sequence[str]]) -> bytes:
     return buf.getvalue()
 
 
+def make_vector_pdf_bytes(lines: Sequence[str]) -> bytes:
+    """Build a minimal valid Type1/Helvetica vector PDF with native extractable text."""
+    stream_lines = ["BT", "/F1 16 Tf", "50 740 Td"]
+    for idx, text in enumerate(lines):
+        if idx > 0:
+            stream_lines.append("0 -28 Td")
+        escaped = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        stream_lines.append(f"({escaped}) Tj")
+    stream_lines.append("ET")
+    stream = "\n".join(stream_lines).encode("latin-1")
+
+    objs = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+        b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+        f"5 0 obj\n<< /Length {len(stream)} >>\nstream\n".encode("ascii")
+        + stream
+        + b"\nendstream\nendobj\n",
+    ]
+
+    buf = BytesIO()
+    buf.write(b"%PDF-1.4\n")
+    offsets = [0]
+    for obj in objs:
+        offsets.append(buf.tell())
+        buf.write(obj)
+    xref_pos = buf.tell()
+    buf.write(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets[1:]:
+        buf.write(f"{off:010d} 00000 n \n".encode("ascii"))
+    buf.write(
+        f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode(
+            "ascii"
+        )
+    )
+    return buf.getvalue()
+
+
+def make_mixed_pdf_bytes(
+    vector_lines: Sequence[str],
+    raster_pages: Sequence[Sequence[str]],
+) -> bytes:
+    """Create a multi-page PDF with page 1 as vector text and subsequent pages as raster scans."""
+    merged = pdfium.PdfDocument.new()
+    vec_doc = pdfium.PdfDocument(make_vector_pdf_bytes(vector_lines))
+    ras_doc = pdfium.PdfDocument(make_pdf_bytes(raster_pages))
+    try:
+        merged.import_pages(vec_doc)
+        merged.import_pages(ras_doc)
+        out = BytesIO()
+        merged.save(out)
+        return out.getvalue()
+    finally:
+        vec_doc.close()
+        ras_doc.close()
+        merged.close()
+
+
 class StubOcrManager(OcrManager):
     """Deterministic fast fake manager for HTTP/API unit tests."""
 
@@ -150,7 +210,9 @@ class StubOcrManager(OcrManager):
         sort: bool = True,
         preprocess: bool = True,
         min_score: float = 0.5,
+        format_markdown: bool = False,
     ) -> OcrResponse:
+        _ = format_markdown
         if not data or data.startswith(b"CORRUPT"):
             raise InvalidImageError("损坏图像")
         tier = model or self.settings.default_model
