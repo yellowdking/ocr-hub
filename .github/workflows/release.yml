@@ -6,7 +6,10 @@ on:
       - main
     tags:
       - "v*"
-  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
 permissions:
   contents: write
@@ -46,55 +49,20 @@ jobs:
   publish:
     needs: test
     runs-on: ubuntu-latest
+    concurrency:
+      group: ocr-hub-release-publish
+      cancel-in-progress: false
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Resolve version and release eligibility
-        id: check
-        run: |
-          set -euo pipefail
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            TAG="${GITHUB_REF_NAME}"
-            SEMVER="${TAG#v}"
-            echo "should_publish=true" >> "$GITHUB_OUTPUT"
-            echo "needs_git_tag=false" >> "$GITHUB_OUTPUT"
-            echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-            echo "semver=${SEMVER}" >> "$GITHUB_OUTPUT"
-          else
-            SEMVER=$(python3 -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text())['project']['version'])")
-            TAG="v${SEMVER}"
-            if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
-              echo "Tag ${TAG} already exists; skipping auto-release."
-              echo "should_publish=false" >> "$GITHUB_OUTPUT"
-            else
-              echo "should_publish=true" >> "$GITHUB_OUTPUT"
-              echo "needs_git_tag=true" >> "$GITHUB_OUTPUT"
-              echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-              echo "semver=${SEMVER}" >> "$GITHUB_OUTPUT"
-            fi
-          fi
-
-      - name: Set up Docker Buildx
-        if: steps.check.outputs.should_publish == 'true'
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to Docker Hub
-        if: steps.check.outputs.should_publish == 'true'
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME || vars.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Prepare image tags
-        if: steps.check.outputs.should_publish == 'true'
+      - name: Resolve version and ensure git tag on origin
         id: meta
         env:
           RAW_DOCKER_USER: ${{ secrets.DOCKERHUB_USERNAME || vars.DOCKERHUB_USERNAME }}
-          TAG: ${{ steps.check.outputs.tag }}
-          SEMVER: ${{ steps.check.outputs.semver }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           DOCKER_USER=$(printf '%s' "${RAW_DOCKER_USER}" | tr '[:upper:]' '[:lower:]')
@@ -103,6 +71,33 @@ jobs:
             exit 1
           fi
           IMAGE="${DOCKER_USER}/ocr-hub"
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            SEMVER="${TAG#v}"
+            SHOULD_PUBLISH="true"
+          else
+            SEMVER=$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])')
+            TAG="v${SEMVER}"
+            if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+              if gh release view "${TAG}" >/dev/null 2>&1; then
+                echo "Tag ${TAG} and GitHub Release already exist; skipping duplicate publish."
+                SHOULD_PUBLISH="false"
+              else
+                SHOULD_PUBLISH="true"
+              fi
+            else
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git tag -a "${TAG}" -m "Release ${TAG}"
+              git push origin "refs/tags/${TAG}"
+              SHOULD_PUBLISH="true"
+            fi
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "semver=${SEMVER}" >> "$GITHUB_OUTPUT"
+          echo "should_publish=${SHOULD_PUBLISH}" >> "$GITHUB_OUTPUT"
           {
             echo "tags<<EOF"
             echo "${IMAGE}:${TAG}"
@@ -111,8 +106,19 @@ jobs:
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Set up Docker Buildx
+        if: steps.meta.outputs.should_publish == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        if: steps.meta.outputs.should_publish == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME || vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
       - name: Build and push Docker image
-        if: steps.check.outputs.should_publish == 'true'
+        if: steps.meta.outputs.should_publish == 'true'
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -121,19 +127,11 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Tag and publish GitHub Release
-        if: steps.check.outputs.should_publish == 'true'
+      - name: Ensure GitHub Release exists
+        if: steps.meta.outputs.should_publish == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.check.outputs.tag }}
-          NEEDS_GIT_TAG: ${{ steps.check.outputs.needs_git_tag }}
+          REL_TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          set -euo pipefail
-          if [ "${NEEDS_GIT_TAG}" = "true" ]; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git tag -a "${TAG}" -m "Release ${TAG}"
-            git push origin "refs/tags/${TAG}"
-          fi
-          gh release view "${TAG}" >/dev/null 2>&1 || \
-            gh release create "${TAG}" --title "${TAG}" --generate-notes
+          gh release view "${REL_TAG}" >/dev/null 2>&1 || \
+            gh release create "${REL_TAG}" --title "${REL_TAG}" --generate-notes
