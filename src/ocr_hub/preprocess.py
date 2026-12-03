@@ -218,11 +218,11 @@ def maybe_invert_dark_mode(bgr: np.ndarray) -> np.ndarray:
     if bgr.ndim != 3 or bgr.shape[2] < 3 or bgr.size == 0:
         return bgr
 
-    # Subsample large images slightly? No, vectorized numpy luminance on uint8->float32 is <1.5ms.
+    sample = bgr[::4, ::4] if (bgr.shape[0] >= 32 and bgr.shape[1] >= 32) else bgr
     luma = (
-        0.114 * bgr[:, :, 0].astype(np.float32)
-        + 0.587 * bgr[:, :, 1].astype(np.float32)
-        + 0.299 * bgr[:, :, 2].astype(np.float32)
+        0.114 * sample[:, :, 0].astype(np.float32)
+        + 0.587 * sample[:, :, 1].astype(np.float32)
+        + 0.299 * sample[:, :, 2].astype(np.float32)
     )
     median_luma = float(np.median(luma))
     if median_luma >= 75.0:
