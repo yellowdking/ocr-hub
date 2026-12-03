@@ -166,6 +166,7 @@ def _is_local_or_private(hostname: str | None) -> bool:
         return bool(ip.is_loopback or ip.is_private or ip.is_link_local)
     except ValueError:
         return False
+    return False
 
 
 class OcrClient:
@@ -347,7 +348,7 @@ class OcrClient:
     def ping(self, *, timeout: float = 8.0) -> dict[str, Any]:
         """Perform a fresh handshake + signed `/v1/models` check."""
         t0 = time.perf_counter()
-        self.request_raw(
+        _, _, resp_bytes = self.request_raw(
             "GET",
             "/v1/models",
             headers={"Accept": "application/json"},
@@ -355,7 +356,25 @@ class OcrClient:
             force_handshake=True,
         )
         ms = max(1, round((time.perf_counter() - t0) * 1000))
-        return {"ok": True, "latency_ms": ms}
+        caps: list[str] = []
+        with contextlib.suppress(ValueError, UnicodeDecodeError):
+            obj = json.loads(resp_bytes.decode("utf-8"))
+            if isinstance(obj, dict) and isinstance(obj.get("capabilities"), list):
+                caps = [str(c) for c in obj["capabilities"]]
+        return {"ok": True, "latency_ms": ms, "capabilities": caps}
+
+    def capabilities(self, *, timeout: float | None = None) -> list[str]:
+        """Fetch advertised server capability tokens from `GET /v1/models`."""
+        _, _, resp_bytes = self.request_raw(
+            "GET",
+            "/v1/models",
+            headers={"Accept": "application/json"},
+            timeout=timeout,
+        )
+        obj = json.loads(resp_bytes.decode("utf-8"))
+        if isinstance(obj, dict) and isinstance(obj.get("capabilities"), list):
+            return [str(c) for c in obj["capabilities"]]
+        return []
 
     def recognize_bytes(
         self,
@@ -365,16 +384,37 @@ class OcrClient:
         fmt: str = "json",
         model: str | None = None,
         roi: str | None = None,
+        include_markdown: bool = False,
+        pages: str | None = None,
+        page_map: str | None = None,
+        z_main: str | None = None,
+        z_header: str | None = None,
+        z_footer: str | None = None,
+        mirror: bool = False,
         timeout: float | None = None,
     ) -> dict[str, Any] | str:
         """Recognize image or PDF bytes via `POST /v1/ocr`."""
         params: dict[str, str] = {}
         if fmt:
             params["format"] = fmt
+        if include_markdown:
+            params["include_markdown"] = "1"
         if model:
             params["model"] = model
         if roi:
             params["roi"] = roi
+        if pages:
+            params["pages"] = pages.replace(",", "_")
+        if page_map:
+            params["page_map"] = page_map.replace(",", "_")
+        if z_main:
+            params["z_main"] = z_main.replace(",", "_")
+        if z_header:
+            params["z_header"] = z_header.replace(",", "_")
+        if z_footer:
+            params["z_footer"] = z_footer.replace(",", "_")
+        if mirror:
+            params["mirror"] = "1"
         qs = urllib.parse.urlencode(params)
         path = f"/v1/ocr?{qs}" if qs else "/v1/ocr"
         accept = "application/json" if fmt == "json" else "text/plain"
