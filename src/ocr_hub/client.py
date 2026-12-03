@@ -166,7 +166,6 @@ def _is_local_or_private(hostname: str | None) -> bool:
         return bool(ip.is_loopback or ip.is_private or ip.is_link_local)
     except ValueError:
         return False
-    return False
 
 
 class OcrClient:
