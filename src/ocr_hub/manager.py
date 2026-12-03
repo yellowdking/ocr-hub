@@ -36,6 +36,7 @@ from ocr_hub.preprocess import (
     InvalidImageError,
     PreparedImage,
     decode_image_bytes,
+    group_visual_lines,
     maybe_invert_dark_mode,
     pil_to_bgr,
     prepare_bgr_image,
@@ -45,6 +46,12 @@ from ocr_hub.preprocess import (
 )
 from ocr_hub.schemas import HealthResponse, LineResult, ModelInfo, OcrMeta, OcrResponse
 from ocr_hub.table_markdown import LayoutTableFormatter
+from ocr_hub.zones import (
+    PageZoneExtract,
+    ZonesRequestConfig,
+    assemble_zones_payload,
+    transform_pdf_rect_to_upright_px,
+)
 
 __all__ = [
     "InvalidImageError",
@@ -289,6 +296,28 @@ def _validate_roi_bounds(
     if x2 <= x or y2 <= y:
         raise InvalidImageError("ROI crop area is empty")
     return x, y, x2, y2
+
+
+def _render_pdf_page_bgr(page: pdfium.PdfPage, scale: float) -> np.ndarray:
+    """Render a PDFium page at `scale`, closing `bitmap` and freeing intermediate PIL image immediately."""
+    bitmap = page.render(scale=scale)
+    try:
+        pil_img = bitmap.to_pil()
+    finally:
+        bitmap.close()
+    bgr = pil_to_bgr(pil_img)
+    del pil_img
+    return bgr
+
+
+def _pdf_page_upright_pts(page: pdfium.PdfPage) -> tuple[float, float]:
+    bx0, by0, bx1, by1 = page.get_bbox()
+    uw = max(1e-6, float(bx1 - bx0))
+    uh = max(1e-6, float(by1 - by0))
+    rot = int(page.get_rotation() or 0) % 360
+    if rot in (90, 270):
+        return uh, uw
+    return uw, uh
 
 
 class OcrManager:
@@ -656,6 +685,371 @@ class OcrManager:
                 self._aux_last_used["table_markdown"] = time.monotonic()
         return md
 
+    def _crop_and_format_markdown(
+        self,
+        full_bgr: np.ndarray,
+        lines: Sequence[LineResult],
+        crop_bounds: tuple[int, int, int, int] | None = None,
+    ) -> str:
+        """Crop `full_bgr` and shift `lines` into crop-local coordinates before table/layout formatting."""
+        if not lines:
+            return ""
+        if crop_bounds is None:
+            return self._format_page_markdown(full_bgr, lines)
+
+        bh, bw = full_bgr.shape[:2]
+        rx1 = max(0, min(bw - 1, int(crop_bounds[0])))
+        ry1 = max(0, min(bh - 1, int(crop_bounds[1])))
+        rx2 = max(rx1 + 1, min(bw, int(crop_bounds[2])))
+        ry2 = max(ry1 + 1, min(bh, int(crop_bounds[3])))
+        if rx1 == 0 and ry1 == 0 and rx2 == bw and ry2 == bh:
+            return self._format_page_markdown(full_bgr, lines)
+
+        sub_bgr = np.ascontiguousarray(full_bgr[ry1:ry2, rx1:rx2])
+        cw = rx2 - rx1
+        ch = ry2 - ry1
+        shifted: list[LineResult] = []
+        for ln in lines:
+            s_box = [
+                [
+                    round(min(max(0.0, float(pt[0]) - float(rx1)), float(cw)), 2),
+                    round(min(max(0.0, float(pt[1]) - float(ry1)), float(ch)), 2),
+                ]
+                for pt in ln.box
+            ]
+            s_xyxy = _box_xyxy(s_box)
+            shifted.append(
+                LineResult(
+                    text=ln.text,
+                    score=ln.score,
+                    box=s_box,
+                    rect=_xyxy_to_rect(s_xyxy, cw, ch),
+                    page=ln.page,
+                )
+            )
+        return self._format_page_markdown(sub_bgr, shifted)
+
+    def _format_native_pdf_markdown(
+        self,
+        page: pdfium.PdfPage,
+        lines: Sequence[LineResult],
+        *,
+        eff_scale: float,
+        rot_w_pt: float,
+        rot_h_pt: float,
+        fallback_text: str,
+        crop_bounds: tuple[int, int, int, int] | None = None,
+    ) -> str:
+        """Fast-path single-column native PDF prose; otherwise render at `<=1280px` for table formatting."""
+        if not lines:
+            return ""
+
+        rows = group_visual_lines(lines)
+        if all(len(r) == 1 for r in rows):
+            return fallback_text
+
+        md_scale = min(eff_scale, 1280.0 / max(rot_w_pt, rot_h_pt, 1.0))
+        md_bgr = _render_pdf_page_bgr(page, md_scale)
+        mh, mw = md_bgr.shape[:2]
+        ratio = md_scale / max(1e-6, eff_scale)
+
+        if abs(ratio - 1.0) <= 1e-4:
+            scaled_lines = list(lines)
+            scaled_crop = crop_bounds
+        else:
+            scaled_lines = []
+            for ln in lines:
+                s_box = [
+                    [
+                        round(min(max(0.0, float(pt[0]) * ratio), float(mw)), 2),
+                        round(min(max(0.0, float(pt[1]) * ratio), float(mh)), 2),
+                    ]
+                    for pt in ln.box
+                ]
+                s_xyxy = _box_xyxy(s_box)
+                scaled_lines.append(
+                    LineResult(
+                        text=ln.text,
+                        score=ln.score,
+                        box=s_box,
+                        rect=_xyxy_to_rect(s_xyxy, mw, mh),
+                        page=ln.page,
+                    )
+                )
+            scaled_crop = (
+                (
+                    max(0, min(mw - 1, math.floor(crop_bounds[0] * ratio))),
+                    max(0, min(mh - 1, math.floor(crop_bounds[1] * ratio))),
+                    max(1, min(mw, math.ceil(crop_bounds[2] * ratio))),
+                    max(1, min(mh, math.ceil(crop_bounds[3] * ratio))),
+                )
+                if crop_bounds is not None
+                else None
+            )
+
+        out_md = self._crop_and_format_markdown(md_bgr, scaled_lines, scaled_crop)
+        del md_bgr
+        return out_md
+
+    @staticmethod
+    def _order_zone_bucket(
+        bucket: list[LineResult],
+        *,
+        sort: bool,
+    ) -> tuple[list[LineResult], str]:
+        if not bucket:
+            return [], ""
+        if sort:
+            return sort_lines_reading_order(bucket)
+        return bucket, "\n".join(item.text for item in bucket)
+
+    def _partition_upright_lines_by_zones(
+        self,
+        upright_lines: Sequence[LineResult],
+        *,
+        pw: int,
+        ph: int,
+        p_orig: int,
+        zones_cfg: ZonesRequestConfig,
+        sort: bool,
+        expect_portrait: bool = True,
+    ) -> tuple[
+        list[LineResult],
+        str,
+        tuple[int, int, int, int] | None,
+        list[LineResult],
+        str,
+        list[LineResult],
+        str,
+    ]:
+        r_main = (
+            zones_cfg.z_main.resolve_pixel_bounds(
+                pw,
+                ph,
+                p_orig=p_orig,
+                mirror=zones_cfg.mirror,
+                expect_portrait=expect_portrait,
+            )
+            if zones_cfg.z_main is not None
+            else None
+        )
+        r_hdr = (
+            zones_cfg.z_header.resolve_pixel_bounds(
+                pw,
+                ph,
+                p_orig=p_orig,
+                mirror=zones_cfg.mirror,
+                expect_portrait=expect_portrait,
+            )
+            if zones_cfg.z_header is not None
+            else None
+        )
+        r_ftr = (
+            zones_cfg.z_footer.resolve_pixel_bounds(
+                pw,
+                ph,
+                p_orig=p_orig,
+                mirror=zones_cfg.mirror,
+                expect_portrait=expect_portrait,
+            )
+            if zones_cfg.z_footer is not None
+            else None
+        )
+
+        def _in_rect(rect_b: tuple[int, int, int, int] | None, cx: float, cy: float) -> bool:
+            return rect_b is not None and rect_b[0] <= cx <= rect_b[2] and rect_b[1] <= cy <= rect_b[3]
+
+        b_main: list[LineResult] = []
+        b_hdr: list[LineResult] = []
+        b_ftr: list[LineResult] = []
+        for ln in upright_lines:
+            x1, y1, x2, y2 = _box_xyxy(ln.box)
+            cx = 0.5 * (x1 + x2)
+            cy = 0.5 * (y1 + y2)
+            if _in_rect(r_main, cx, cy):
+                b_main.append(ln)
+            elif _in_rect(r_hdr, cx, cy):
+                b_hdr.append(ln)
+            elif _in_rect(r_ftr, cx, cy):
+                b_ftr.append(ln)
+
+        ord_main, txt_main = self._order_zone_bucket(b_main, sort=sort)
+        ord_hdr, txt_hdr = self._order_zone_bucket(b_hdr, sort=sort)
+        ord_ftr, txt_ftr = self._order_zone_bucket(b_ftr, sort=sort)
+        return ord_main, txt_main, r_main, ord_hdr, txt_hdr, ord_ftr, txt_ftr
+
+    def _infer_upright_work_bgr(
+        self,
+        work_bgr: np.ndarray,
+        *,
+        tier: ModelTier,
+        preprocess: bool,
+        min_score: float,
+        page_num: int,
+    ) -> list[LineResult]:
+        work_h, work_w = work_bgr.shape[:2]
+        long_side = max(work_h, work_w)
+        short_side = max(1, min(work_h, work_w))
+        should_slice = (
+            preprocess
+            and self.settings.enable_slice
+            and long_side > 2560
+            and (float(long_side) / float(short_side)) >= 2.8
+        )
+        if should_slice:
+            return self._infer_sliced_bgr(
+                work_bgr,
+                tier=tier,
+                min_score=min_score,
+                page_num=page_num,
+            )
+        prepared = prepare_bgr_image(
+            work_bgr,
+            roi=None,
+            preprocess=preprocess,
+            max_image_side=self.settings.max_image_side,
+        )
+        return self._infer_prepared_to_lines(
+            prepared,
+            tier=tier,
+            min_score=min_score,
+            page_num=page_num,
+        )
+
+    def _process_bgr_page_zones(
+        self,
+        orig_bgr: np.ndarray,
+        *,
+        tier: ModelTier,
+        zones_cfg: ZonesRequestConfig,
+        sort: bool,
+        preprocess: bool,
+        min_score: float,
+        p_orig: int,
+        format_markdown: bool,
+        expect_portrait: bool | None = None,
+    ) -> tuple[list[LineResult], PageZoneExtract, int, int]:
+        """Single-pass whole-page orient + single-pass OCR + multi-zone partitioning."""
+        orig_h, orig_w = orig_bgr.shape[:2]
+        work_bgr, angle_applied = self._orient_bgr(orig_bgr)
+        work_h, work_w = work_bgr.shape[:2]
+        eff_expect_portrait = (work_w <= work_h * 1.05) if expect_portrait is None else bool(expect_portrait)
+
+        active_rects: list[tuple[int, int, int, int]] = []
+        for z_box in (zones_cfg.z_main, zones_cfg.z_header, zones_cfg.z_footer):
+            if z_box is not None:
+                active_rects.append(
+                    z_box.resolve_pixel_bounds(
+                        work_w,
+                        work_h,
+                        p_orig=p_orig,
+                        mirror=zones_cfg.mirror,
+                        expect_portrait=eff_expect_portrait,
+                    )
+                )
+
+        if not active_rects:
+            empty_ext = PageZoneExtract(page_orig=p_orig, main_markdown="" if format_markdown else None)
+            return [], empty_ext, orig_w, orig_h
+
+        ux1 = min(r[0] for r in active_rects)
+        uy1 = min(r[1] for r in active_rects)
+        ux2 = max(r[2] for r in active_rects)
+        uy2 = max(r[3] for r in active_rects)
+        uw = ux2 - ux1
+        uh = uy2 - uy1
+
+        # Crop to union bbox only when safe from narrow-strip slice/upscale misfires
+        use_union_crop = (
+            (uw * uh) <= int(0.90 * work_w * work_h)
+            and min(uw, uh) >= 160
+            and (float(max(uw, uh)) / float(max(1, min(uw, uh)))) < 2.8
+        )
+        if use_union_crop:
+            infer_bgr = np.ascontiguousarray(work_bgr[uy1:uy2, ux1:ux2])
+            ox, oy = ux1, uy1
+        else:
+            infer_bgr = work_bgr
+            ox, oy = 0, 0
+
+        raw_lines = self._infer_upright_work_bgr(
+            infer_bgr,
+            tier=tier,
+            preprocess=preprocess,
+            min_score=min_score,
+            page_num=p_orig,
+        )
+        if ox != 0 or oy != 0:
+            upright_lines: list[LineResult] = []
+            for ln in raw_lines:
+                shifted_box = [
+                    [
+                        round(min(max(0.0, float(pt[0]) + float(ox)), float(work_w)), 2),
+                        round(min(max(0.0, float(pt[1]) + float(oy)), float(work_h)), 2),
+                    ]
+                    for pt in ln.box
+                ]
+                s_xyxy = _box_xyxy(shifted_box)
+                upright_lines.append(
+                    LineResult(
+                        text=ln.text,
+                        score=ln.score,
+                        box=shifted_box,
+                        rect=_xyxy_to_rect(s_xyxy, work_w, work_h),
+                        page=p_orig,
+                    )
+                )
+        else:
+            upright_lines = raw_lines
+
+        ord_main, txt_main, r_main, ord_hdr, txt_hdr, ord_ftr, txt_ftr = (
+            self._partition_upright_lines_by_zones(
+                upright_lines,
+                pw=work_w,
+                ph=work_h,
+                p_orig=p_orig,
+                zones_cfg=zones_cfg,
+                sort=sort,
+                expect_portrait=eff_expect_portrait,
+            )
+        )
+
+        md_main: str | None = None
+        if format_markdown:
+            md_main = (
+                self._crop_and_format_markdown(work_bgr, ord_main, r_main)
+                if (ord_main and r_main is not None)
+                else txt_main
+            )
+
+        primary_upright = ord_main if zones_cfg.z_main is not None else [*ord_hdr, *ord_ftr]
+        if angle_applied == 0:
+            mapped_lines = list(primary_upright)
+        else:
+            mapped_lines = []
+            for ln in primary_upright:
+                m_box, m_rect = map_upright_box_to_original(ln.box, angle_applied, orig_w, orig_h)
+                mapped_lines.append(
+                    LineResult(
+                        text=ln.text,
+                        score=ln.score,
+                        box=m_box,
+                        rect=m_rect,
+                        page=p_orig,
+                    )
+                )
+
+        extract = PageZoneExtract(
+            page_orig=p_orig,
+            main_text=txt_main,
+            main_markdown=md_main,
+            main_lines=ord_main,
+            main_zone_width=(r_main[2] - r_main[0]) if r_main is not None else 0,
+            header_text=txt_hdr,
+            footer_text=txt_ftr,
+        )
+        return mapped_lines, extract, orig_w, orig_h
+
     def _process_bgr_page(
         self,
         orig_bgr: np.ndarray,
@@ -760,6 +1154,7 @@ class OcrManager:
         preprocess: bool,
         min_score: float,
         format_markdown: bool = False,
+        zones_config: ZonesRequestConfig | None = None,
     ) -> OcrResponse:
         t0 = time.perf_counter()
         if not data:
@@ -768,9 +1163,10 @@ class OcrManager:
             raise InvalidImageError("不支持的文件格式")
 
         effective_min_score = max(0.0, min(1.0, float(min_score)))
+        zones_payload: dict[str, Any] | None = None
 
         if data[:5] == b"%PDF-":
-            lines, text, md_text, orig_w, orig_h, pages = self._recognize_pdf_sync(
+            lines, text, md_text, zones_payload, orig_w, orig_h, pages = self._recognize_pdf_sync(
                 data,
                 tier=tier,
                 roi=roi,
@@ -778,20 +1174,42 @@ class OcrManager:
                 preprocess=preprocess,
                 min_score=effective_min_score,
                 format_markdown=format_markdown,
+                zones_config=zones_config,
             )
         else:
             rgb = decode_image_bytes(data)
             orig_bgr = pil_to_bgr(rgb)
-            lines, text, md_text, orig_w, orig_h = self._process_bgr_page(
-                orig_bgr,
-                tier=tier,
-                roi=roi,
-                sort=sort,
-                preprocess=preprocess,
-                min_score=effective_min_score,
-                page_num=1,
-                format_markdown=format_markdown,
-            )
+            if zones_config is not None and zones_config.has_zones:
+                p_orig = zones_config.resolve_image_orig_page()
+                lines, page_ext, orig_w, orig_h = self._process_bgr_page_zones(
+                    orig_bgr,
+                    tier=tier,
+                    zones_cfg=zones_config,
+                    sort=sort,
+                    preprocess=preprocess,
+                    min_score=effective_min_score,
+                    p_orig=p_orig,
+                    format_markdown=format_markdown,
+                )
+                zones_payload = assemble_zones_payload([page_ext], include_markdown=format_markdown)
+                if zones_config.z_main is not None:
+                    text = str(zones_payload["main"]["text"])
+                    md_text = str(zones_payload["main"].get("markdown", "")) if format_markdown else None
+                else:
+                    text = str(zones_payload["merged"]["text"])
+                    md_text = str(zones_payload["merged"].get("markdown", "")) if format_markdown else None
+            else:
+                p_orig = zones_config.resolve_image_orig_page() if zones_config is not None else 1
+                lines, text, md_text, orig_w, orig_h = self._process_bgr_page(
+                    orig_bgr,
+                    tier=tier,
+                    roi=roi,
+                    sort=sort,
+                    preprocess=preprocess,
+                    min_score=effective_min_score,
+                    page_num=p_orig,
+                    format_markdown=format_markdown,
+                )
             pages = 1
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -807,7 +1225,9 @@ class OcrManager:
             ),
         }
         if "markdown" in OcrResponse.model_fields:
-            resp_kwargs["markdown"] = md_text if format_markdown else None
+            resp_kwargs["markdown"] = (md_text if md_text is not None else "") if format_markdown else None
+        if "zones" in OcrResponse.model_fields and zones_payload is not None:
+            resp_kwargs["zones"] = zones_payload
         return OcrResponse(**resp_kwargs)
 
     def _try_extract_pdf_native_page(
@@ -819,12 +1239,15 @@ class OcrManager:
         roi: Sequence[int] | None,
         sort: bool,
     ) -> tuple[bool, list[LineResult], str, int, int]:
-        """Inspect PDF text layer and image objects; return native lines when non-scanned."""
+        """Inspect PDF text layer and image objects; return upright native lines when non-scanned."""
         bx0, by0, bx1, by1 = page.get_bbox()
         bbox_w_pt = max(1e-6, float(bx1 - bx0))
         bbox_h_pt = max(1e-6, float(by1 - by0))
-        page_px_w = max(1, round(bbox_w_pt * scale))
-        page_px_h = max(1, round(bbox_h_pt * scale))
+        rot = int(page.get_rotation() or 0) % 360
+        rot_w_pt = bbox_h_pt if rot in (90, 270) else bbox_w_pt
+        rot_h_pt = bbox_w_pt if rot in (90, 270) else bbox_h_pt
+        page_px_w = max(1, round(rot_w_pt * scale))
+        page_px_h = max(1, round(rot_h_pt * scale))
 
         roi_bounds = _validate_roi_bounds(roi, page_px_w, page_px_h)
 
@@ -859,18 +1282,23 @@ class OcrManager:
                 return False, [], "", page_px_w, page_px_h
 
             n_rects = tp.count_rects()
+            has_any_native_rect = False
             native_lines: list[LineResult] = []
+            bbox_tuple = (float(bx0), float(by0), float(bx1), float(by1))
             for r_idx in range(n_rects):
                 l, b, r, t = tp.get_rect(r_idx)
                 raw_seg = tp.get_text_bounded(l, b, r, t)
                 seg_txt = " ".join(raw_seg.splitlines()).strip()
                 if not seg_txt:
                     continue
+                has_any_native_rect = True
 
-                x1 = min(max(0.0, (float(l) - float(bx0)) * scale), float(page_px_w))
-                x2 = min(max(x1, (float(r) - float(bx0)) * scale), float(page_px_w))
-                y1 = min(max(0.0, (float(by1) - float(t)) * scale), float(page_px_h))
-                y2 = min(max(y1, (float(by1) - float(b)) * scale), float(page_px_h))
+                x1, y1, x2, y2, _, _ = transform_pdf_rect_to_upright_px(
+                    (float(l), float(b), float(r), float(t)),
+                    bbox_tuple,
+                    rotation_deg=rot,
+                    scale=scale,
+                )
 
                 if roi_bounds is not None:
                     rx1, ry1, rx2, ry2 = roi_bounds
@@ -895,8 +1323,10 @@ class OcrManager:
                     )
                 )
 
-            if not native_lines:
+            if not has_any_native_rect:
                 return False, [], "", page_px_w, page_px_h
+            if not native_lines:
+                return True, [], "", page_px_w, page_px_h
 
             if sort:
                 ordered, p_text = sort_lines_reading_order(native_lines)
@@ -918,7 +1348,8 @@ class OcrManager:
         preprocess: bool,
         min_score: float,
         format_markdown: bool = False,
-    ) -> tuple[list[LineResult], str, str | None, int, int, int]:
+        zones_config: ZonesRequestConfig | None = None,
+    ) -> tuple[list[LineResult], str, str | None, dict[str, Any] | None, int, int, int]:
         try:
             doc = pdfium.PdfDocument(data)
         except Exception as exc:
@@ -929,83 +1360,201 @@ class OcrManager:
             if total_pages <= 0:
                 raise InvalidImageError("PDF document has no pages")
 
-            num_pages = min(total_pages, max(1, self.settings.max_pdf_pages))
+            if zones_config is not None and zones_config.is_active:
+                page_plan = zones_config.resolve_pdf_page_plan(total_pages, self.settings.max_pdf_pages)
+            else:
+                num_default = min(total_pages, max(1, self.settings.max_pdf_pages))
+                page_plan = [(i, i + 1) for i in range(num_default)]
+
+            use_zones = zones_config is not None and zones_config.has_zones
             dpi = max(72.0, float(self.settings.pdf_dpi))
             scale = dpi / PDF_POINTS_PER_INCH
+            max_side_cap = float(max(self.settings.max_image_side, 3840))
+
+            # Pre-inspect upright page dimensions across selected pages for portrait-majority detection
+            plan_upright_pts: list[tuple[float, float]] = []
+            for doc_idx, _p_orig in page_plan:
+                try:
+                    probe_p = doc[doc_idx]
+                except Exception as exc:
+                    raise InvalidImageError(f"Failed to open PDF page {doc_idx + 1}: {exc}") from exc
+                try:
+                    plan_upright_pts.append(_pdf_page_upright_pts(probe_p))
+                finally:
+                    with contextlib.suppress(Exception):
+                        probe_p.close()
+
+            portrait_votes = sum(1 for rw, rh in plan_upright_pts if rw <= rh * 1.05)
+            expect_portrait = portrait_votes > (len(page_plan) / 2.0)
 
             all_lines: list[LineResult] = []
             page_texts: list[str] = []
             page_markdowns: list[str] = []
+            zone_extracts: list[PageZoneExtract] = []
             first_w = 0
             first_h = 0
 
-            for idx in range(num_pages):
+            for plan_idx, (doc_idx, p_orig) in enumerate(page_plan):
+                rot_w_pt, rot_h_pt = plan_upright_pts[plan_idx]
+                long_pt = max(rot_w_pt, rot_h_pt, 1.0)
+                short_pt = max(1e-6, min(rot_w_pt, rot_h_pt))
+                if (long_pt / short_pt) >= 2.8:
+                    eff_scale = min(scale, float(_SLICE_MAX_SHORT_SIDE) / short_pt, 16384.0 / long_pt)
+                else:
+                    eff_scale = min(scale, max_side_cap / long_pt)
+                eff_scale = max(0.05, eff_scale)
+
+                eff_roi: list[int] | tuple[int, int, int, int] | None = roi
+                if roi is not None and not use_zones and abs(eff_scale - scale) > 1e-6:
+                    s_factor = eff_scale / scale
+                    eff_roi = [
+                        max(0, round(float(roi[0]) * s_factor)),
+                        max(0, round(float(roi[1]) * s_factor)),
+                        max(1, round(float(roi[2]) * s_factor)),
+                        max(1, round(float(roi[3]) * s_factor)),
+                    ]
+
                 try:
-                    page = doc[idx]
+                    page = doc[doc_idx]
                 except Exception as exc:
-                    raise InvalidImageError(f"Failed to open PDF page {idx + 1}: {exc}") from exc
+                    raise InvalidImageError(f"Failed to open PDF page {doc_idx + 1}: {exc}") from exc
 
                 try:
                     used_native = False
                     if self.settings.pdf_native_text:
                         used_native, p_lines, p_text, pw, ph = self._try_extract_pdf_native_page(
                             page,
-                            page_num=idx + 1,
-                            scale=scale,
-                            roi=roi,
-                            sort=sort,
+                            page_num=p_orig,
+                            scale=eff_scale,
+                            roi=None if use_zones else eff_roi,
+                            sort=False if use_zones else sort,
                         )
                         if used_native:
-                            if idx == 0:
+                            if plan_idx == 0:
+                                first_w = pw
+                                first_h = ph
+                            if use_zones and zones_config is not None:
+                                ord_main, txt_main, r_main, ord_hdr, txt_hdr, ord_ftr, txt_ftr = (
+                                    self._partition_upright_lines_by_zones(
+                                        p_lines,
+                                        pw=pw,
+                                        ph=ph,
+                                        p_orig=p_orig,
+                                        zones_cfg=zones_config,
+                                        sort=sort,
+                                        expect_portrait=expect_portrait,
+                                    )
+                                )
+                                md_main: str | None = None
+                                if format_markdown:
+                                    if ord_main and r_main is not None:
+                                        md_main = self._format_native_pdf_markdown(
+                                            page,
+                                            ord_main,
+                                            eff_scale=eff_scale,
+                                            rot_w_pt=rot_w_pt,
+                                            rot_h_pt=rot_h_pt,
+                                            fallback_text=txt_main,
+                                            crop_bounds=r_main,
+                                        )
+                                    else:
+                                        md_main = txt_main
+
+                                primary_lines = (
+                                    ord_main if zones_config.z_main is not None else [*ord_hdr, *ord_ftr]
+                                )
+                                all_lines.extend(primary_lines)
+                                zone_extracts.append(
+                                    PageZoneExtract(
+                                        page_orig=p_orig,
+                                        main_text=txt_main,
+                                        main_markdown=md_main,
+                                        main_lines=ord_main,
+                                        main_zone_width=(r_main[2] - r_main[0]) if r_main is not None else 0,
+                                        header_text=txt_hdr,
+                                        footer_text=txt_ftr,
+                                    )
+                                )
+                            else:
+                                all_lines.extend(p_lines)
+                                if p_text:
+                                    page_texts.append(p_text)
+                                if format_markdown and p_lines:
+                                    roi_px = _validate_roi_bounds(eff_roi, pw, ph)
+                                    p_md = self._format_native_pdf_markdown(
+                                        page,
+                                        p_lines,
+                                        eff_scale=eff_scale,
+                                        rot_w_pt=rot_w_pt,
+                                        rot_h_pt=rot_h_pt,
+                                        fallback_text=p_text,
+                                        crop_bounds=roi_px,
+                                    )
+                                    if p_md:
+                                        page_markdowns.append(p_md)
+
+                    if not used_native:
+                        page_bgr = _render_pdf_page_bgr(page, eff_scale)
+
+                        if use_zones and zones_config is not None:
+                            p_lines, ext, pw, ph = self._process_bgr_page_zones(
+                                page_bgr,
+                                tier=tier,
+                                zones_cfg=zones_config,
+                                sort=sort,
+                                preprocess=preprocess,
+                                min_score=min_score,
+                                p_orig=p_orig,
+                                format_markdown=format_markdown,
+                                expect_portrait=expect_portrait,
+                            )
+                            del page_bgr
+                            if plan_idx == 0:
+                                first_w = pw
+                                first_h = ph
+                            all_lines.extend(p_lines)
+                            zone_extracts.append(ext)
+                        else:
+                            p_lines, p_text, p_md, pw, ph = self._process_bgr_page(
+                                page_bgr,
+                                tier=tier,
+                                roi=eff_roi,
+                                sort=sort,
+                                preprocess=preprocess,
+                                min_score=min_score,
+                                page_num=p_orig,
+                                format_markdown=format_markdown,
+                            )
+                            del page_bgr
+                            if plan_idx == 0:
                                 first_w = pw
                                 first_h = ph
                             all_lines.extend(p_lines)
                             if p_text:
                                 page_texts.append(p_text)
-                            if format_markdown:
-                                bitmap = page.render(scale=scale)
-                                try:
-                                    pil_img = bitmap.to_pil()
-                                finally:
-                                    bitmap.close()
-                                p_md = self._format_page_markdown(pil_to_bgr(pil_img), p_lines)
-                                if p_md:
-                                    page_markdowns.append(p_md)
-
-                    if not used_native:
-                        bitmap = page.render(scale=scale)
-                        try:
-                            pil_img = bitmap.to_pil()
-                        finally:
-                            bitmap.close()
-                        p_lines, p_text, p_md, pw, ph = self._process_bgr_page(
-                            pil_to_bgr(pil_img),
-                            tier=tier,
-                            roi=roi,
-                            sort=sort,
-                            preprocess=preprocess,
-                            min_score=min_score,
-                            page_num=idx + 1,
-                            format_markdown=format_markdown,
-                        )
-                        if idx == 0:
-                            first_w = pw
-                            first_h = ph
-                        all_lines.extend(p_lines)
-                        if p_text:
-                            page_texts.append(p_text)
-                        if format_markdown and p_md:
-                            page_markdowns.append(p_md)
+                            if format_markdown and p_md:
+                                page_markdowns.append(p_md)
                 except InvalidImageError:
                     raise
                 except Exception as exc:
-                    raise InvalidImageError(f"Failed to render PDF page {idx + 1}: {exc}") from exc
+                    raise InvalidImageError(f"Failed to render PDF page {doc_idx + 1}: {exc}") from exc
                 finally:
                     with contextlib.suppress(Exception):
                         page.close()
 
+            num_processed = len(page_plan)
+            if use_zones and zones_config is not None:
+                zones_payload = assemble_zones_payload(zone_extracts, include_markdown=format_markdown)
+                if zones_config.z_main is not None:
+                    top_text = str(zones_payload["main"]["text"])
+                    top_md = str(zones_payload["main"].get("markdown", "")) if format_markdown else None
+                else:
+                    top_text = str(zones_payload["merged"]["text"])
+                    top_md = str(zones_payload["merged"].get("markdown", "")) if format_markdown else None
+                return all_lines, top_text, top_md, zones_payload, first_w, first_h, num_processed
+
             joined_md = "\n\n---\n\n".join(page_markdowns) if format_markdown else None
-            return all_lines, "\n\n".join(page_texts), joined_md, first_w, first_h, num_pages
+            return all_lines, "\n\n".join(page_texts), joined_md, None, first_w, first_h, num_processed
         finally:
             with contextlib.suppress(Exception):
                 doc.close()
@@ -1020,6 +1569,7 @@ class OcrManager:
         preprocess: bool = True,
         min_score: float = 0.5,
         format_markdown: bool = False,
+        zones_config: ZonesRequestConfig | None = None,
     ) -> OcrResponse:
         """Run OCR on image or PDF bytes with queue bounding and concurrency limiting."""
         tier: ModelTier = model if model is not None else self.settings.default_model
@@ -1054,6 +1604,7 @@ class OcrManager:
                 preprocess=preprocess,
                 min_score=min_score,
                 format_markdown=format_markdown,
+                zones_config=zones_config,
             )
         finally:
             self._semaphore.release()
