@@ -1,4 +1,4 @@
-"""FastAPI HTTP application for OCR Hub (`v0.4.0` with zero-config `OHP-v1` anti-abuse gate)."""
+"""FastAPI HTTP application for OCR Hub (`v0.6.0` with zero-config `OHP-v1` anti-abuse gate)."""
 
 from __future__ import annotations
 
@@ -63,6 +63,7 @@ from ocr_hub.security import (
     verify_hmac_signature,
     verify_ohp_ticket,
 )
+from ocr_hub.zones import ZonesRequestConfig, parse_page_spec, parse_zone_box
 
 _STATIC_INDEX = Path(__file__).resolve().parent / "static" / "index.html"
 _MAX_BATCH_ITEMS = 16
@@ -224,14 +225,18 @@ def _format_markdown(result: OcrResponse) -> str:
     return "\n\n---\n\n".join(sections)
 
 
-def _supports_format_markdown(mgr: OcrManager) -> bool:
+def _supports_mgr_param(mgr: OcrManager, param_name: str) -> bool:
     try:
         params = inspect.signature(mgr.recognize_bytes).parameters
     except (TypeError, ValueError):
         return False
-    return "format_markdown" in params or any(
+    return param_name in params or any(
         param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
     )
+
+
+def _supports_format_markdown(mgr: OcrManager) -> bool:
+    return _supports_mgr_param(mgr, "format_markdown")
 
 
 def _extract_images_from_content(content: Any) -> list[str]:
@@ -657,6 +662,13 @@ def create_app(
         preprocess: Annotated[bool | None, Query()] = None,
         min_score: Annotated[float | None, Query(ge=0.0, le=1.0)] = None,
         format: Annotated[str | None, Query()] = None,
+        include_markdown: Annotated[str | None, Query()] = None,
+        pages: Annotated[str | None, Query()] = None,
+        page_map: Annotated[str | None, Query()] = None,
+        z_main: Annotated[str | None, Query()] = None,
+        z_header: Annotated[str | None, Query()] = None,
+        z_footer: Annotated[str | None, Query()] = None,
+        mirror: Annotated[str | None, Query()] = None,
     ) -> Response | OcrResponse:
         max_bytes = int(cfg.max_upload_mb * 1024 * 1024)
         content_type = request.headers.get("content-type", "").lower()
@@ -667,6 +679,13 @@ def create_app(
         eff_preprocess: bool = True if preprocess is None else preprocess
         eff_min_score: float = 0.5 if min_score is None else min_score
         eff_format: str | None = format
+        raw_inc_md: Any = include_markdown
+        eff_pages: str | None = pages
+        eff_page_map: str | None = page_map
+        raw_z_main: Any = z_main
+        raw_z_header: Any = z_header
+        raw_z_footer: Any = z_footer
+        raw_mirror: Any = mirror
 
         if "multipart/form-data" in content_type:
             form = await request.form()
@@ -713,6 +732,22 @@ def create_app(
             if eff_format is None and "format" in form:
                 fmt_val = form.get("format")
                 eff_format = str(fmt_val) if fmt_val is not None else None
+            if raw_inc_md is None and "include_markdown" in form:
+                raw_inc_md = form.get("include_markdown")
+            if eff_pages is None and "pages" in form:
+                v_pages = form.get("pages")
+                eff_pages = str(v_pages) if v_pages is not None else None
+            if eff_page_map is None and "page_map" in form:
+                v_pmap = form.get("page_map")
+                eff_page_map = str(v_pmap) if v_pmap is not None else None
+            if raw_z_main is None and "z_main" in form:
+                raw_z_main = form.get("z_main")
+            if raw_z_header is None and "z_header" in form:
+                raw_z_header = form.get("z_header")
+            if raw_z_footer is None and "z_footer" in form:
+                raw_z_footer = form.get("z_footer")
+            if raw_mirror is None and "mirror" in form:
+                raw_mirror = form.get("mirror")
 
         elif "application/json" in content_type:
             json_limit = int(max_bytes * 1.45) + 65536
@@ -735,6 +770,20 @@ def create_app(
                 eff_min_score = payload.min_score
             if eff_format is None and payload.format is not None:
                 eff_format = payload.format
+            if raw_inc_md is None and payload.include_markdown is not None:
+                raw_inc_md = payload.include_markdown
+            if eff_pages is None and payload.pages is not None:
+                eff_pages = payload.pages
+            if eff_page_map is None and payload.page_map is not None:
+                eff_page_map = payload.page_map
+            if raw_z_main is None and payload.z_main is not None:
+                raw_z_main = payload.z_main
+            if raw_z_header is None and payload.z_header is not None:
+                raw_z_header = payload.z_header
+            if raw_z_footer is None and payload.z_footer is not None:
+                raw_z_footer = payload.z_footer
+            if raw_mirror is None and payload.mirror is not None:
+                raw_mirror = payload.mirror
 
         elif "application/x-www-form-urlencoded" in content_type:
             form_limit = int(max_bytes * 1.45) + 65536
@@ -764,6 +813,20 @@ def create_app(
                 eff_min_score = _parse_min_score(parsed_qs["min_score"][0], 0.5)
             if eff_format is None and "format" in parsed_qs:
                 eff_format = parsed_qs["format"][0]
+            if raw_inc_md is None and "include_markdown" in parsed_qs:
+                raw_inc_md = parsed_qs["include_markdown"][0]
+            if eff_pages is None and "pages" in parsed_qs:
+                eff_pages = parsed_qs["pages"][0]
+            if eff_page_map is None and "page_map" in parsed_qs:
+                eff_page_map = parsed_qs["page_map"][0]
+            if raw_z_main is None and "z_main" in parsed_qs:
+                raw_z_main = parsed_qs["z_main"][0]
+            if raw_z_header is None and "z_header" in parsed_qs:
+                raw_z_header = parsed_qs["z_header"][0]
+            if raw_z_footer is None and "z_footer" in parsed_qs:
+                raw_z_footer = parsed_qs["z_footer"][0]
+            if raw_mirror is None and "mirror" in parsed_qs:
+                raw_mirror = parsed_qs["mirror"][0]
 
         else:
             data = await _read_body_bounded(request, max_bytes)
@@ -771,6 +834,23 @@ def create_app(
                 raise InvalidImageError("空请求体")
 
         out_mode = _resolve_output_mode(eff_format, request.headers.get("accept", ""))
+        eff_include_md = _parse_bool(raw_inc_md, False)
+        eff_mirror = _parse_bool(raw_mirror, False)
+
+        if eff_pages is not None and eff_pages.strip():
+            parse_page_spec(eff_pages, max_page=None, param_name="pages")
+        if eff_page_map is not None and eff_page_map.strip():
+            parse_page_spec(eff_page_map, max_page=None, param_name="page_map")
+
+        zones_cfg = ZonesRequestConfig(
+            pages=eff_pages,
+            page_map=eff_page_map,
+            z_main=parse_zone_box(raw_z_main, param_name="z_main"),
+            z_header=parse_zone_box(raw_z_header, param_name="z_header"),
+            z_footer=parse_zone_box(raw_z_footer, param_name="z_footer"),
+            mirror=eff_mirror,
+        )
+
         rec_kwargs: dict[str, Any] = {
             "model": eff_model,
             "roi": eff_roi,
@@ -779,7 +859,9 @@ def create_app(
             "min_score": eff_min_score,
         }
         if _supports_format_markdown(mgr):
-            rec_kwargs["format_markdown"] = out_mode == "markdown"
+            rec_kwargs["format_markdown"] = (out_mode == "markdown") or eff_include_md
+        if zones_cfg.is_active and _supports_mgr_param(mgr, "zones_config"):
+            rec_kwargs["zones_config"] = zones_cfg
 
         client_ip = _get_client_ip(request)
         with ip_concurrency_limiter.guard(client_ip) as allowed_slot:
@@ -790,11 +872,8 @@ def create_app(
         if out_mode == "text":
             return PlainTextResponse(content=result.text)
         if out_mode == "markdown":
-            md_content = (
-                result.markdown
-                if isinstance(getattr(result, "markdown", None), str) and result.markdown
-                else _format_markdown(result)
-            )
+            md_val = getattr(result, "markdown", None)
+            md_content = str(md_val) if md_val is not None else _format_markdown(result)
             return PlainTextResponse(
                 content=md_content,
                 media_type="text/markdown; charset=utf-8",
