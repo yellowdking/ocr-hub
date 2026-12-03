@@ -4,13 +4,15 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, SerializerFunctionWrapHandler, model_serializer, model_validator
 
 from ocr_hub.config import ModelTier
 
 OutputFormat = Literal["text", "json", "markdown", "md"]
+DEFAULT_CAPABILITIES: tuple[str, ...] = ("zones_v1", "pages_v1", "dual_markdown")
 
 __all__ = [
+    "DEFAULT_CAPABILITIES",
     "BatchItemResult",
     "BatchJsonItem",
     "BatchJsonRequest",
@@ -56,7 +58,17 @@ class OcrResponse(BaseModel):
     text: str
     lines: list[LineResult]
     meta: OcrMeta
-    markdown: str | None = Field(default=None, exclude=True)
+    markdown: str | None = None
+    zones: dict[str, Any] | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize_optional_v6_fields(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data = handler(self)
+        if self.markdown is None:
+            data.pop("markdown", None)
+        if self.zones is None:
+            data.pop("zones", None)
+        return data
 
 
 class OcrJsonRequest(BaseModel):
@@ -71,6 +83,13 @@ class OcrJsonRequest(BaseModel):
     preprocess: bool = True
     min_score: float = Field(default=0.5, ge=0.0, le=1.0)
     format: OutputFormat | None = None
+    include_markdown: bool | None = None
+    pages: str | None = None
+    page_map: str | None = None
+    z_main: str | list[float] | None = None
+    z_header: str | list[float] | None = None
+    z_footer: str | list[float] | None = None
+    mirror: bool | None = None
 
     @model_validator(mode="after")
     def _ensure_image_payload(self) -> OcrJsonRequest:
@@ -129,6 +148,7 @@ class ModelCard(BaseModel):
 class ModelListResponse(BaseModel):
     object: Literal["list"] = "list"
     data: list[ModelCard]
+    capabilities: list[str] = Field(default_factory=lambda: list(DEFAULT_CAPABILITIES))
 
 
 class LivenessResponse(BaseModel):
