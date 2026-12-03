@@ -21,7 +21,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 ModelTier = Literal["fast", "accurate"]
 AuthMode = Literal["builtin", "key", "none"]
 
-_USER_AGENT = "ocr-hub/0.5.0"
+_USER_AGENT = "ocr-hub/0.6.0"
 
 
 class Settings(BaseSettings):
