@@ -59,6 +59,12 @@ def _build_parser(settings: Settings) -> argparse.ArgumentParser:
         help="输出格式",
     )
     run_p.add_argument("--json", dest="as_json", action="store_true", help="输出 JSON")
+    run_p.add_argument("--pages", default="", help="页码范围 (如 1-10)")
+    run_p.add_argument("--page-map", default="", help="原书真实页码映射")
+    run_p.add_argument("--z-main", default="", help="正文归一化选区 x_y_w_h")
+    run_p.add_argument("--z-header", default="", help="页眉归一化选区 x_y_w_h")
+    run_p.add_argument("--z-footer", default="", help="页脚归一化选区 x_y_w_h")
+    run_p.add_argument("--mirror", action="store_true", help="偶数页镜像选区")
 
     proxy_p = subparsers.add_parser("proxy", help="本地回环免签桥接代理")
     proxy_p.add_argument("--remote", required=True, help="远端服务地址 (如 ip:18620)")
@@ -74,6 +80,7 @@ async def _run_local_ocr(
     settings: Settings,
     model: ModelTier | None,
     format_markdown: bool = False,
+    zones_config: Any = None,
 ) -> tuple[dict[str, Any], str | None]:
     from ocr_hub.manager import OcrManager
 
@@ -83,10 +90,11 @@ async def _run_local_ocr(
         rec_kwargs: dict[str, Any] = {"model": model}
         try:
             params = inspect.signature(mgr.recognize_bytes).parameters
-            if "format_markdown" in params or any(
-                param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
-            ):
+            has_varkw = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
+            if "format_markdown" in params or has_varkw:
                 rec_kwargs["format_markdown"] = format_markdown
+            if zones_config is not None and ("zones_config" in params or has_varkw):
+                rec_kwargs["zones_config"] = zones_config
         except (TypeError, ValueError):
             pass
 
@@ -95,11 +103,8 @@ async def _run_local_ocr(
         if format_markdown:
             from ocr_hub.app import _format_markdown
 
-            md_text = (
-                result.markdown
-                if isinstance(getattr(result, "markdown", None), str) and result.markdown
-                else _format_markdown(result)
-            )
+            md_val = getattr(result, "markdown", None)
+            md_text = str(md_val) if md_val is not None else _format_markdown(result)
         return result.model_dump(), md_text
     finally:
         await mgr.stop()
@@ -253,6 +258,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 mime="application/pdf" if data.startswith(b"%PDF-") else "application/octet-stream",
                 fmt="markdown" if eff_fmt == "markdown" else "json",
                 model=args.model,
+                pages=args.pages or None,
+                page_map=args.page_map or None,
+                z_main=args.z_main or None,
+                z_header=args.z_header or None,
+                z_footer=args.z_footer or None,
+                mirror=bool(args.mirror),
             )
             if eff_fmt == "markdown":
                 md_output = res if isinstance(res, str) else str(res.get("text", ""))
@@ -270,12 +281,23 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if payload is None and md_output is None:
             try:
+                from ocr_hub.zones import ZonesRequestConfig, parse_zone_box
+
+                z_cfg = ZonesRequestConfig(
+                    pages=args.pages or None,
+                    page_map=args.page_map or None,
+                    z_main=parse_zone_box(args.z_main or None, param_name="z_main"),
+                    z_header=parse_zone_box(args.z_header or None, param_name="z_header"),
+                    z_footer=parse_zone_box(args.z_footer or None, param_name="z_footer"),
+                    mirror=bool(args.mirror),
+                )
                 payload, md_output = asyncio.run(
                     _run_local_ocr(
                         data,
                         settings=settings,
                         model=args.model,
                         format_markdown=(eff_fmt == "markdown"),
+                        zones_config=z_cfg if z_cfg.is_active else None,
                     )
                 )
             except Exception as exc:
