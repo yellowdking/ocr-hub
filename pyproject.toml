@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ocr-hub"
-version = "0.5.0"
+version = "0.6.0"
 description = "Lightweight standalone Chinese and English OCR service"
 requires-python = ">=3.10"
 license = "Apache-2.0"
