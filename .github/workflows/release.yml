@@ -104,14 +104,29 @@ jobs:
           fi
 
           python3 -c '
-          import pathlib, re, sys
-          sys.path.insert(0, "src")
-          import ocr_hub
-          from ocr_hub import config
+          import ast, pathlib, sys
           ver = sys.argv[1]
-          assert ocr_hub.__version__ == ver, f"__version__={ocr_hub.__version__} != {ver}"
-          ua_suffix = config._USER_AGENT.split("/", 1)[-1]
-          assert ua_suffix == ver, f"_USER_AGENT={config._USER_AGENT} != {ver}"
+
+          def read_str_assign(path: str, name: str) -> str:
+              tree = ast.parse(pathlib.Path(path).read_text(encoding="utf-8"), filename=path)
+              for node in tree.body:
+                  if isinstance(node, ast.Assign):
+                      for target in node.targets:
+                          if isinstance(target, ast.Name) and target.id == name:
+                              val = ast.literal_eval(node.value)
+                              if isinstance(val, str):
+                                  return val
+                  elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name and node.value is not None:
+                      val = ast.literal_eval(node.value)
+                      if isinstance(val, str):
+                          return val
+              raise SystemExit(f"Missing string constant {name} in {path}")
+
+          init_ver = read_str_assign("src/ocr_hub/__init__.py", "__version__")
+          assert init_ver == ver, f"__version__={init_ver} != {ver}"
+          ua = read_str_assign("src/ocr_hub/config.py", "_USER_AGENT")
+          ua_suffix = ua.split("/", 1)[-1]
+          assert ua_suffix == ver, f"_USER_AGENT={ua} != {ver}"
           print(f"Verified version consistency: {ver}")
           ' "${SEMVER}"
 
@@ -164,8 +179,14 @@ jobs:
           fi
 
           docker exec ocr-hub-release-smoke python -c "
+          import ocr_hub
           from PIL import Image, ImageDraw, ImageFont
+          from ocr_hub import config
           from ocr_hub.client import OcrClient
+
+          expected_ver = '${{ steps.meta.outputs.semver }}'
+          assert ocr_hub.__version__ == expected_ver, f'{ocr_hub.__version__} != {expected_ver}'
+          assert config._USER_AGENT == f'ocr-hub/{expected_ver}', config._USER_AGENT
 
           font = ImageFont.load_default(size=40)
           p1 = Image.new('RGB', (760, 320), 'white')
