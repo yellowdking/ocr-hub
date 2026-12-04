@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import hmac
+import http.client
 import ipaddress
 import json
 import re
@@ -21,6 +22,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -29,7 +31,9 @@ DEFAULT_OCR_PORT = 18620
 OHP_VERSION = "OHP-v1"
 OHP_PROTOCOL_KEY = b"ocr-hub-protocol-v1:9f4c2e7a1b8d3065e4a9c7d2f1803b56"
 _DEFAULT_CLIENT_NAME = "ocr-hub-sdk/1"
+_CLIENT_NAME_RE = re.compile(r"^[A-Za-z0-9._/-]{1,64}$")
 _TICKET_REFRESH_MARGIN_S = 60.0
+_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 
 __all__ = [
     "DEFAULT_OCR_PORT",
@@ -51,11 +55,28 @@ class OcrClientError(RuntimeError):
         self.status_code = status_code
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject HTTP 3xx redirects so signed headers and keys are never leaked."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        return None
+
+
 @dataclass(slots=True)
 class _TicketState:
     ticket: str
     session_key: str
     expires_at_mono: float
+    expires_at_wall: float
+    refresh_margin_s: float
     clock_offset_s: float
 
 
@@ -100,7 +121,7 @@ def _sign_request_headers(
 
 def parse_endpoint(
     host_or_url: str,
-    port: int | str | None = DEFAULT_OCR_PORT,
+    port: int | str | None = None,
     *,
     scheme: str = "http",
 ) -> tuple[str, str, int, str]:
@@ -109,14 +130,19 @@ def parse_endpoint(
     if not raw:
         raise ValueError("缺少服务地址")
 
-    default_port = int(port) if port not in (None, "", 0, "0") else DEFAULT_OCR_PORT
-    if not (1 <= default_port <= 65535):
-        raise ValueError("端口无效")
+    has_explicit_port = port not in (None, "", 0, "0")
+    explicit_port = DEFAULT_OCR_PORT
+    if has_explicit_port:
+        explicit_port = int(port)  # type: ignore[arg-type]
+        if not (1 <= explicit_port <= 65535):
+            raise ValueError("端口无效")
 
     has_scheme = "://" in raw
+    was_ocrhub = False
     if raw.lower().startswith("ocrhub://"):
         raw = "http://" + raw[len("ocrhub://") :]
         has_scheme = True
+        was_ocrhub = True
     elif raw.lower().startswith("ocrhubs://"):
         raw = "https://" + raw[len("ocrhubs://") :]
         has_scheme = True
@@ -132,9 +158,20 @@ def parse_endpoint(
     if eff_scheme not in ("http", "https") or not split.hostname:
         raise ValueError("服务地址无效")
 
-    eff_port = split.port if split.port is not None else (
-        443 if (has_scheme and eff_scheme == "https" and port in (None, "", 0, "0")) else default_port
-    )
+    try:
+        url_port = split.port
+    except ValueError as exc:
+        raise ValueError("端口无效") from exc
+
+    if url_port is not None:
+        eff_port = url_port
+    elif has_explicit_port:
+        eff_port = explicit_port
+    elif has_scheme and not was_ocrhub:
+        eff_port = 443 if eff_scheme == "https" else 80
+    else:
+        eff_port = DEFAULT_OCR_PORT
+
     if not (1 <= eff_port <= 65535):
         raise ValueError("端口无效")
 
@@ -146,11 +183,10 @@ def parse_endpoint(
             break
 
     netloc_host = f"[{host_clean}]" if ":" in host_clean else host_clean
-    netloc = (
-        netloc_host
-        if (eff_scheme == "https" and eff_port == 443 and split.port is None)
-        else f"{netloc_host}:{eff_port}"
+    omit_port = url_port is None and (
+        (eff_scheme == "https" and eff_port == 443) or (eff_scheme == "http" and eff_port == 80)
     )
+    netloc = netloc_host if omit_port else f"{netloc_host}:{eff_port}"
     base_url = urllib.parse.urlunsplit((eff_scheme, netloc, path, "", "")).rstrip("/")
     return (eff_scheme, host_clean, eff_port, base_url)
 
@@ -168,38 +204,99 @@ def _is_local_or_private(hostname: str | None) -> bool:
         return False
 
 
+def _format_roi_param(roi: str | Sequence[int] | None) -> str | None:
+    if roi is None:
+        return None
+    if isinstance(roi, Sequence) and not isinstance(roi, (str, bytes, bytearray)):
+        return ",".join(str(int(v)) for v in roi)
+    text = str(roi).strip()
+    if not text:
+        return None
+    if text.startswith("["):
+        with contextlib.suppress(ValueError, TypeError):
+            parsed = json.loads(text)
+            if isinstance(parsed, list) and len(parsed) == 4:
+                return ",".join(str(int(v)) for v in parsed)
+    return text.replace(" ", "")
+
+
+def _format_zone_param(val: str | Sequence[float] | None) -> str | None:
+    if val is None:
+        return None
+    if isinstance(val, Sequence) and not isinstance(val, (str, bytes, bytearray)):
+        return "_".join(str(v) for v in val)
+    text = str(val).strip()
+    if not text:
+        return None
+    if text.startswith("["):
+        with contextlib.suppress(ValueError, TypeError):
+            parsed = json.loads(text)
+            if isinstance(parsed, list):
+                return "_".join(str(v) for v in parsed)
+        text = text.strip("[]")
+    return re.sub(r"[\s,]+", "_", text).strip("_")
+
+
 class OcrClient:
     """Thread-safe zero-key `OHP-v1` client for OCR Hub."""
 
     def __init__(
         self,
         host: str = "127.0.0.1",
-        port: int | str = DEFAULT_OCR_PORT,
+        port: int | str | None = None,
         *,
         scheme: str = "http",
         api_key: str = "",
         timeout: float = 30.0,
         client_name: str = _DEFAULT_CLIENT_NAME,
     ) -> None:
+        clean_name = (client_name or "").strip()
+        if not _CLIENT_NAME_RE.match(clean_name):
+            raise ValueError("client_name 格式无效")
         self.scheme, self.host, self.port, self.base_url = parse_endpoint(host, port, scheme=scheme)
         self.api_key = api_key.strip()
         self.timeout = max(1.0, float(timeout))
-        self.client_name = client_name
+        self.client_name = clean_name
         self._lock = threading.Lock()
+        self._handshake_lock = threading.Lock()
         self._ticket_state: _TicketState | None = None
+        self._clock_offset_s: float = 0.0
+
+        handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
+        if _is_local_or_private(self.host):
+            handlers.append(urllib.request.ProxyHandler({}))
+        self._opener = urllib.request.build_opener(*handlers)
 
     def _open(self, req: urllib.request.Request, timeout: float):
-        if _is_local_or_private(self.host):
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            return opener.open(req, timeout=timeout)
-        return urllib.request.urlopen(req, timeout=timeout)
+        return self._opener.open(req, timeout=timeout)
 
-    def handshake(self, *, timeout: float | None = None, _clock_offset: float = 0.0) -> dict[str, Any]:
-        """Execute Stage-1 `POST /v1/handshake` and cache the 10-minute session ticket."""
+    @staticmethod
+    def _is_ticket_fresh(st: _TicketState | None, failed_ticket: str | None = None) -> bool:
+        if st is None:
+            return False
+        if failed_ticket is not None and st.ticket == failed_ticket:
+            return False
+        now_m = time.monotonic()
+        now_w = time.time() + st.clock_offset_s
+        return (st.expires_at_mono - now_m) > st.refresh_margin_s and (st.expires_at_wall - now_w) > st.refresh_margin_s
+
+    def _do_handshake(
+        self,
+        *,
+        timeout: float | None = None,
+        _clock_offset: float | None = None,
+        _allow_skew_retry: bool = True,
+    ) -> tuple[dict[str, Any], _TicketState]:
         eff_timeout = self.timeout if timeout is None else max(1.0, float(timeout))
+        if _clock_offset is None:
+            with self._lock:
+                eff_offset = self._clock_offset_s
+        else:
+            eff_offset = float(_clock_offset)
+
         url = f"{self.base_url}/v1/handshake"
         client_nonce = secrets.token_hex(16)
-        ts = int(time.time() + _clock_offset)
+        ts = int(time.time() + eff_offset)
         proof = compute_handshake_proof(ts, client_nonce, self.client_name)
         body = json.dumps(
             {"client_nonce": client_nonce, "ts": ts, "client": self.client_name},
@@ -219,9 +316,16 @@ class OcrClient:
 
         try:
             with self._open(req, timeout=eff_timeout) as resp:
-                data = json.loads(resp.read(16384).decode("utf-8"))
+                raw_resp = resp.read(_MAX_RESPONSE_BYTES + 1)
+                if len(raw_resp) > _MAX_RESPONSE_BYTES:
+                    raise OcrClientError("响应体积超出上限", status_code=resp.status)
+                try:
+                    data = json.loads(raw_resp.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise OcrClientError("响应格式无效", status_code=resp.status) from exc
         except urllib.error.HTTPError as exc:
             code = exc.code
+            srv_hdr = exc.headers.get("X-OCR-Server-Time") if exc.headers else None
             raw_err = b""
             try:
                 raw_err = exc.read(8192)
@@ -229,56 +333,105 @@ class OcrClient:
                 with contextlib.suppress(Exception):
                     exc.close()
 
-            if code == 409 and _clock_offset == 0.0:
+            if code == 409 and _allow_skew_retry:
+                srv_time: float | None = None
                 with contextlib.suppress(ValueError, UnicodeDecodeError):
                     err_obj = json.loads(raw_err.decode("utf-8"))
-                    srv_time = err_obj.get("server_time")
-                    if isinstance(srv_time, (int, float)):
-                        return self.handshake(
-                            timeout=eff_timeout,
-                            _clock_offset=float(srv_time) - time.time(),
-                        )
+                    if isinstance(err_obj, dict) and isinstance(err_obj.get("server_time"), (int, float)):
+                        srv_time = float(err_obj["server_time"])
+                if srv_time is None and srv_hdr:
+                    with contextlib.suppress(ValueError):
+                        srv_time = float(srv_hdr)
+                if srv_time is not None:
+                    new_offset = srv_time - time.time()
+                    with self._lock:
+                        self._clock_offset_s = new_offset
+                    return self._do_handshake(
+                        timeout=eff_timeout,
+                        _clock_offset=new_offset,
+                        _allow_skew_retry=False,
+                    )
             detail = self._parse_detail(raw_err) or f"HTTP {code}"
             raise OcrClientError(detail, status_code=code) from None
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
             raise OcrClientError(f"连接失败: {exc}") from exc
 
+        if not isinstance(data, dict):
+            raise OcrClientError("无效握手响应", status_code=401)
         ticket = str(data.get("ticket") or "").strip()
         server_nonce = str(data.get("server_nonce") or "").strip()
-        expires_in = float(data.get("expires_in") or 600.0)
-        srv_time = data.get("server_time")
+        expires_in = max(10.0, float(data.get("expires_in") or 600.0))
+        srv_time_val = data.get("server_time")
         if not ticket or not server_nonce:
             raise OcrClientError("无效握手响应", status_code=401)
 
-        offset = float(srv_time) - time.time() if isinstance(srv_time, (int, float)) else _clock_offset
+        offset = float(srv_time_val) - time.time() if isinstance(srv_time_val, (int, float)) else eff_offset
+        srv_wall = float(srv_time_val) if isinstance(srv_time_val, (int, float)) else (time.time() + offset)
+        margin = min(_TICKET_REFRESH_MARGIN_S, max(5.0, expires_in * 0.2))
         state = _TicketState(
             ticket=ticket,
             session_key=derive_session_key(client_nonce, server_nonce),
-            expires_at_mono=time.monotonic() + max(30.0, expires_in),
+            expires_at_mono=time.monotonic() + expires_in,
+            expires_at_wall=srv_wall + expires_in,
+            refresh_margin_s=margin,
             clock_offset_s=offset,
         )
         with self._lock:
             self._ticket_state = state
+            self._clock_offset_s = offset
+        return data, state
+
+    def handshake(self, *, timeout: float | None = None, _clock_offset: float | None = None) -> dict[str, Any]:
+        """Execute Stage-1 `POST /v1/handshake` and cache the session ticket."""
+        data, _ = self._do_handshake(timeout=timeout, _clock_offset=_clock_offset)
         return data
 
-    def _get_ticket(self, *, force: bool = False, timeout: float | None = None) -> _TicketState:
+    def _ensure_ticket(
+        self,
+        failed_ticket: str | None = None,
+        *,
+        force: bool = False,
+        timeout: float | None = None,
+    ) -> _TicketState:
         if not force:
-            now_m = time.monotonic()
             with self._lock:
                 st = self._ticket_state
-                if st is not None and (st.expires_at_mono - now_m) > _TICKET_REFRESH_MARGIN_S:
-                    return st
-        self.handshake(timeout=timeout)
-        with self._lock:
-            assert self._ticket_state is not None
-            return self._ticket_state
+                if self._is_ticket_fresh(st, failed_ticket=failed_ticket):
+                    return st  # type: ignore[return-value]
+        with self._handshake_lock:
+            if not force:
+                with self._lock:
+                    st = self._ticket_state
+                    if self._is_ticket_fresh(st, failed_ticket=failed_ticket):
+                        return st  # type: ignore[return-value]
+            _, state = self._do_handshake(timeout=timeout)
+            return state
+
+    def _get_ticket(self, *, force: bool = False, timeout: float | None = None) -> _TicketState:
+        return self._ensure_ticket(force=force, timeout=timeout)
 
     @staticmethod
     def _parse_detail(raw: bytes) -> str:
         with contextlib.suppress(ValueError, UnicodeDecodeError):
             obj = json.loads(raw.decode("utf-8"))
-            if isinstance(obj, dict) and obj.get("detail"):
-                return str(obj["detail"])
+            if isinstance(obj, dict) and obj.get("detail") is not None:
+                detail = obj["detail"]
+                if isinstance(detail, list):
+                    parts: list[str] = []
+                    for item in detail:
+                        if isinstance(item, dict):
+                            msg = str(item.get("msg") or "").strip()
+                            loc = ".".join(str(p) for p in item.get("loc", ()) if p is not None)
+                            if loc and msg:
+                                parts.append(f"{loc}: {msg}")
+                            elif msg:
+                                parts.append(msg)
+                            else:
+                                parts.append(json.dumps(item, ensure_ascii=False))
+                        else:
+                            parts.append(str(item))
+                    return "; ".join(p for p in parts if p)
+                return str(detail)
         return ""
 
     def request_raw(
@@ -293,8 +446,18 @@ class OcrClient:
     ) -> tuple[int, str, bytes]:
         """Execute an authenticated HTTP call against OCR Hub, returning `(status, content_type, body)`."""
         eff_timeout = self.timeout if timeout is None else max(1.0, float(timeout))
-        norm_path = path_with_query if path_with_query.startswith("/") else f"/{path_with_query}"
-        url = f"{self.base_url}{norm_path}"
+        clean_path = (path_with_query or "/").split("#", 1)[0].strip() or "/"
+        if not clean_path.startswith("/"):
+            clean_path = f"/{clean_path}"
+        if "?" in clean_path:
+            path_part, query_part = clean_path.split("?", 1)
+            clean_path = f"{path_part}?{query_part}" if query_part else (path_part or "/")
+        clean_path = clean_path.replace(" ", "%20")
+
+        eff_method = method.upper()
+        eff_body = b"" if eff_method in ("GET", "HEAD") else body
+        url = f"{self.base_url}{clean_path}"
+        used_ticket: str | None = None
 
         for attempt in range(2):
             req_headers: dict[str, str] = {}
@@ -302,44 +465,80 @@ class OcrClient:
                 req_headers.update(headers)
 
             if self.api_key:
-                req_headers.update(_sign_request_headers(self.api_key, method, norm_path, body))
+                with self._lock:
+                    offset = self._clock_offset_s
+                ts = int(time.time() + offset)
+                req_headers.update(
+                    _sign_request_headers(
+                        self.api_key,
+                        eff_method,
+                        clean_path,
+                        eff_body,
+                        timestamp=ts,
+                    )
+                )
             else:
-                st = self._get_ticket(
-                    force=(force_handshake if attempt == 0 else True),
+                st = self._ensure_ticket(
+                    failed_ticket=used_ticket if attempt > 0 else None,
+                    force=(force_handshake if attempt == 0 else False),
                     timeout=min(eff_timeout, 8.0),
                 )
+                used_ticket = st.ticket
                 ts = int(time.time() + st.clock_offset_s)
                 req_headers.update(
                     _sign_request_headers(
                         st.session_key,
-                        method,
-                        norm_path,
-                        body,
+                        eff_method,
+                        clean_path,
+                        eff_body,
                         ticket=st.ticket,
                         timestamp=ts,
                     )
                 )
 
-            data_arg = body if method.upper() not in ("GET", "HEAD") else None
-            req = urllib.request.Request(url, data=data_arg, headers=req_headers, method=method.upper())
+            data_arg = eff_body if eff_method not in ("GET", "HEAD") else None
+            req = urllib.request.Request(url, data=data_arg, headers=req_headers, method=eff_method)
             try:
                 with self._open(req, timeout=eff_timeout) as resp:
-                    return resp.status, (resp.headers.get("Content-Type") or ""), resp.read()
+                    resp_bytes = resp.read(_MAX_RESPONSE_BYTES + 1)
+                    if len(resp_bytes) > _MAX_RESPONSE_BYTES:
+                        raise OcrClientError("响应体积超出上限", status_code=resp.status)
+                    return resp.status, (resp.headers.get("Content-Type") or ""), resp_bytes
             except urllib.error.HTTPError as exc:
                 code = exc.code
+                srv_hdr = exc.headers.get("X-OCR-Server-Time") if exc.headers else None
                 raw_err = b""
                 try:
                     raw_err = exc.read(16384)
                 finally:
                     with contextlib.suppress(Exception):
                         exc.close()
-                if code == 401 and not self.api_key and attempt == 0:
-                    with self._lock:
-                        self._ticket_state = None
-                    continue
+
+                if code == 401 and attempt == 0:
+                    if not self.api_key:
+                        if srv_hdr:
+                            with contextlib.suppress(ValueError):
+                                new_offset = float(srv_hdr) - time.time()
+                                with self._lock:
+                                    self._clock_offset_s = new_offset
+                        continue
+
+                    if srv_hdr:
+                        try:
+                            new_offset = float(srv_hdr) - time.time()
+                            with self._lock:
+                                self._clock_offset_s = new_offset
+                            continue
+                        except ValueError:
+                            pass
+                    else:
+                        with contextlib.suppress(OcrClientError):
+                            self._do_handshake(timeout=min(eff_timeout, 8.0))
+                            continue
+
                 detail = self._parse_detail(raw_err) or f"HTTP {code}"
                 raise OcrClientError(detail, status_code=code) from None
-            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
                 raise OcrClientError(f"连接失败: {exc}") from exc
 
         raise OcrClientError("未授权", status_code=401)
@@ -364,13 +563,16 @@ class OcrClient:
 
     def capabilities(self, *, timeout: float | None = None) -> list[str]:
         """Fetch advertised server capability tokens from `GET /v1/models`."""
-        _, _, resp_bytes = self.request_raw(
+        status, _, resp_bytes = self.request_raw(
             "GET",
             "/v1/models",
             headers={"Accept": "application/json"},
             timeout=timeout,
         )
-        obj = json.loads(resp_bytes.decode("utf-8"))
+        try:
+            obj = json.loads(resp_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise OcrClientError("响应格式无效", status_code=status) from exc
         if isinstance(obj, dict) and isinstance(obj.get("capabilities"), list):
             return [str(c) for c in obj["capabilities"]]
         return []
@@ -382,13 +584,16 @@ class OcrClient:
         mime: str = "application/octet-stream",
         fmt: str = "json",
         model: str | None = None,
-        roi: str | None = None,
+        roi: str | Sequence[int] | None = None,
+        sort: bool | None = None,
+        preprocess: bool | None = None,
+        min_score: float | None = None,
         include_markdown: bool = False,
         pages: str | None = None,
         page_map: str | None = None,
-        z_main: str | None = None,
-        z_header: str | None = None,
-        z_footer: str | None = None,
+        z_main: str | Sequence[float] | None = None,
+        z_header: str | Sequence[float] | None = None,
+        z_footer: str | Sequence[float] | None = None,
         mirror: bool = False,
         timeout: float | None = None,
     ) -> dict[str, Any] | str:
@@ -400,33 +605,49 @@ class OcrClient:
             params["include_markdown"] = "1"
         if model:
             params["model"] = model
-        if roi:
-            params["roi"] = roi
+        roi_val = _format_roi_param(roi)
+        if roi_val:
+            params["roi"] = roi_val
+        if sort is not None:
+            params["sort"] = "true" if sort else "false"
+        if preprocess is not None:
+            params["preprocess"] = "true" if preprocess else "false"
+        if min_score is not None:
+            params["min_score"] = str(float(min_score))
         if pages:
             params["pages"] = pages.replace(",", "_")
         if page_map:
             params["page_map"] = page_map.replace(",", "_")
-        if z_main:
-            params["z_main"] = z_main.replace(",", "_")
-        if z_header:
-            params["z_header"] = z_header.replace(",", "_")
-        if z_footer:
-            params["z_footer"] = z_footer.replace(",", "_")
+        zm_val = _format_zone_param(z_main)
+        if zm_val:
+            params["z_main"] = zm_val
+        zh_val = _format_zone_param(z_header)
+        if zh_val:
+            params["z_header"] = zh_val
+        zf_val = _format_zone_param(z_footer)
+        if zf_val:
+            params["z_footer"] = zf_val
         if mirror:
             params["mirror"] = "1"
         qs = urllib.parse.urlencode(params)
         path = f"/v1/ocr?{qs}" if qs else "/v1/ocr"
         accept = "application/json" if fmt == "json" else "text/plain"
-        _, ct, resp_bytes = self.request_raw(
+        status, ct, resp_bytes = self.request_raw(
             "POST",
             path,
             body=data,
             headers={"Content-Type": mime, "Accept": accept},
             timeout=timeout,
         )
-        text_body = resp_bytes.decode("utf-8", errors="replace")
+        try:
+            text_body = resp_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise OcrClientError("响应编码无效", status_code=status) from exc
         if fmt == "json" or "application/json" in ct.lower():
-            return json.loads(text_body)
+            try:
+                return json.loads(text_body)
+            except json.JSONDecodeError as exc:
+                raise OcrClientError("响应格式无效", status_code=status) from exc
         return text_body
 
     def recognize_file(
@@ -435,10 +656,38 @@ class OcrClient:
         *,
         fmt: str = "text",
         model: str | None = None,
+        roi: str | Sequence[int] | None = None,
+        sort: bool | None = None,
+        preprocess: bool | None = None,
+        min_score: float | None = None,
+        include_markdown: bool = False,
+        pages: str | None = None,
+        page_map: str | None = None,
+        z_main: str | Sequence[float] | None = None,
+        z_header: str | Sequence[float] | None = None,
+        z_footer: str | Sequence[float] | None = None,
+        mirror: bool = False,
         timeout: float | None = None,
     ) -> str | dict[str, Any]:
         """Read a local image/PDF file and recognize text."""
         file_path = Path(path)
         data = file_path.read_bytes()
-        mime = "application/pdf" if data.startswith(b"%PDF-") else "application/octet-stream"
-        return self.recognize_bytes(data, mime=mime, fmt=fmt, model=model, timeout=timeout)
+        mime = "application/pdf" if b"%PDF-" in data[:1024] else "application/octet-stream"
+        return self.recognize_bytes(
+            data,
+            mime=mime,
+            fmt=fmt,
+            model=model,
+            roi=roi,
+            sort=sort,
+            preprocess=preprocess,
+            min_score=min_score,
+            include_markdown=include_markdown,
+            pages=pages,
+            page_map=page_map,
+            z_main=z_main,
+            z_header=z_header,
+            z_footer=z_footer,
+            mirror=mirror,
+            timeout=timeout,
+        )

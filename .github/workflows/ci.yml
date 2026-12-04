@@ -6,9 +6,17 @@ on:
       - main
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       UV_PYTHON: "3.12"
     steps:
@@ -30,7 +38,7 @@ jobs:
         run: uv python install 3.12
 
       - name: Sync dependencies
-        run: uv sync --extra dev
+        run: uv sync --frozen --extra dev
 
       - name: Lint with ruff
         run: uv run ruff check src tests
@@ -40,18 +48,27 @@ jobs:
 
   docker:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Build Docker image
-        run: |
-          docker build -t ocr-hub:ci .
-          docker image ls ocr-hub:ci
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
 
-      - name: Run zero-key container and verify built-in anti-abuse + OCR SDK
+      - name: Build Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: ocr-hub:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Run zero-key container and verify built-in anti-abuse + OCR SDK + PDF zones
         run: |
           set -euo pipefail
+          docker image ls ocr-hub:ci
           docker run -d --name ocr-hub-test \
             -p 127.0.0.1:18620:18620 \
             ocr-hub:ci
@@ -72,15 +89,27 @@ jobs:
           fi
 
           # Loopback health check inside container (used by HEALTHCHECK)
-          docker exec ocr-hub-test python -c "import urllib.request; assert urllib.request.urlopen('http://127.0.0.1:18620/v1/health', timeout=3).status == 200"
+          docker exec ocr-hub-test python -c "import urllib.request; assert urllib.request.urlopen('http://127.0.0.1:18620/v1/health', timeout=5).status == 200"
 
           docker exec ocr-hub-test python -c "
           from PIL import Image, ImageDraw, ImageFont
+          font = ImageFont.load_default(size=40)
           img = Image.new('RGB', (600, 160), 'white')
           draw = ImageDraw.Draw(img)
-          font = ImageFont.load_default(size=40)
           draw.text((40, 55), 'OCR Hub Test 2026', fill='black', font=font)
           img.save('/tmp/smoke.png', format='PNG')
+
+          p1 = Image.new('RGB', (760, 320), 'white')
+          d1 = ImageDraw.Draw(p1)
+          d1.text((40, 30), 'TOP HEADER 1111', fill='black', font=font)
+          d1.text((40, 180), 'MAIN PAGE1 7788', fill='black', font=font)
+
+          p2 = Image.new('RGB', (760, 320), 'white')
+          d2 = ImageDraw.Draw(p2)
+          d2.text((40, 30), 'TOP HEADER 2222', fill='black', font=font)
+          d2.text((40, 180), 'MAIN PAGE2 9900', fill='black', font=font)
+
+          p1.save('/tmp/smoke.pdf', format='PDF', save_all=True, append_images=[p2], resolution=200.0)
           "
           docker cp ocr-hub-test:/tmp/smoke.png /tmp/smoke.png
 
@@ -100,7 +129,7 @@ jobs:
             exit 1
           fi
 
-          # Assert zero-key built-in OcrClient / CLI succeeds with ONLY IP & Port!
+          # Assert zero-key built-in OcrClient / CLI succeeds with ONLY IP & Port
           recognized=$(docker exec ocr-hub-test ocr-hub run /tmp/smoke.png --host 127.0.0.1 --port 18620)
           echo "Zero-key CLI recognized: ${recognized}"
           printf '%s\n' "${recognized}" | grep -qi "OCR"
@@ -109,6 +138,8 @@ jobs:
           md_out=$(docker exec ocr-hub-test ocr-hub run /tmp/smoke.png --host 127.0.0.1 --port 18620 --format markdown)
           echo "Zero-key CLI markdown: ${md_out}"
           printf '%s\n' "${md_out}" | grep -qi "OCR"
+
+          # Assert multi-page PDF + z_main + OcrClient E2E inside container
           docker exec ocr-hub-test python -c "
           from pathlib import Path
           from ocr_hub.client import OcrClient
@@ -122,6 +153,20 @@ jobs:
           assert status == 200, status
           assert 'text/markdown' in ct.lower(), ct
           assert 'OCR' in body.decode('utf-8'), body
+
+          pdf_res = client.recognize_file(
+              '/tmp/smoke.pdf',
+              fmt='json',
+              pages='1-2',
+              z_main='0.0_0.45_1.0_0.55',
+              include_markdown=True,
+          )
+          assert pdf_res['meta']['pages'] == 2, pdf_res['meta']
+          assert '7788' in pdf_res['text'], pdf_res['text']
+          assert '9900' in pdf_res['text'], pdf_res['text']
+          assert '1111' not in pdf_res['text'], pdf_res['text']
+          assert '2222' not in pdf_res['text'], pdf_res['text']
+          assert pdf_res.get('zones', {}).get('main'), pdf_res.get('zones')
           "
 
       - name: Cleanup container

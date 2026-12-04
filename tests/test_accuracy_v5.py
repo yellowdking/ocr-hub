@@ -7,7 +7,9 @@ import re
 from collections import Counter
 from difflib import SequenceMatcher
 from io import BytesIO
+from unittest.mock import patch
 
+import cv2
 import numpy as np
 from conftest import (
     find_cjk_font_path,
@@ -23,8 +25,14 @@ from PIL import Image, ImageDraw
 from ocr_hub.app import create_app
 from ocr_hub.config import Settings
 from ocr_hub.manager import OcrManager
+from ocr_hub.orientation import _softmax, map_upright_box_to_original
 from ocr_hub.preprocess import group_visual_lines, prepare_pil_image, sort_lines_reading_order
 from ocr_hub.schemas import LineResult
+from ocr_hub.table_markdown import (
+    LayoutTableFormatter,
+    _match_cells_and_build_html,
+    html_table_to_markdown,
+)
 
 
 def _make_box_line(
@@ -339,3 +347,141 @@ async def test_accurate_tier_smart_cascade_smoke(shared_real_manager: OcrManager
     if has_cjk:
         assert "高精度第01行" in resp.text
         assert "高精度第12行" in resp.text
+
+
+def test_orientation_guards_and_rotated_chinese_accuracy(shared_real_manager: OcrManager) -> None:
+    det = shared_real_manager._orientation
+    det.ensure_loaded()
+
+    # Fast-return on second ensure_loaded() does not re-hash model from disk
+    with patch("ocr_hub.orientation.ensure_wheel_model", side_effect=AssertionError("should not re-hash")):
+        p = det.ensure_loaded()
+        assert p.is_file()
+
+    # Guard checks: 2D gray, 4-ch BGRA, tall h/w > 5, wide w/h > 5
+    for arr in (
+        np.zeros((200, 200), dtype=np.uint8),
+        np.zeros((200, 200, 4), dtype=np.uint8),
+        np.zeros((600, 100, 3), dtype=np.uint8),
+        np.zeros((100, 600, 3), dtype=np.uint8),
+    ):
+        out, angle = det.detect_and_orient(arr)
+        assert angle == 0
+        assert out is arr
+
+    # _softmax NaN/Inf guard & map_upright_box_to_original edge clamping
+    sm = _softmax(np.array([[1.0, np.nan, np.inf, -np.inf]], dtype=np.float32))
+    assert bool(np.all(np.isfinite(sm)))
+    _, rect = map_upright_box_to_original([[100.0, 80.0]] * 4, 0, 100, 80)
+    assert rect == [99, 79, 1, 1]
+
+    # Empirically verify 0/90/180/270 orientation accuracy on synthetic Chinese text image
+    has_cjk = find_cjk_font_path() is not None
+    lines = (
+        ["第一行 中文方向测试 101", "第二行 文档识别验证 202", "第三行 精度基准测试 303", "第四行 自动旋转检测 404"]
+        if has_cjk
+        else ["First Line Orientation 101", "Second Line Verify 202", "Third Line Test 303", "Fourth Line Check 404"]
+    )
+    upright = render_text_image(lines, width=820, height=380, font_size=42)
+    for transpose_op, expected_angle in (
+        (None, 0),
+        (Image.Transpose.ROTATE_270, 270),
+        (Image.Transpose.ROTATE_180, 180),
+        (Image.Transpose.ROTATE_90, 90),
+    ):
+        test_img = upright if transpose_op is None else upright.transpose(transpose_op)
+        bgr = cv2.cvtColor(np.asarray(test_img), cv2.COLOR_RGB2BGR)
+        _, angle = det.detect_and_orient(bgr)
+        assert angle == expected_angle
+
+
+def test_html_table_to_markdown_escaping_and_hardening() -> None:
+    # 1. HTML escaping prevents < and & from corrupting cells or shifting columns
+    tokens = ["<tr>", "<td></td>", "<td></td>", "</tr>", "<tr>", "<td></td>", "<td></td>", "</tr>"]
+    bboxes = np.array(
+        [
+            [0, 0, 100, 40],
+            [110, 0, 210, 40],
+            [0, 50, 100, 90],
+            [110, 50, 210, 90],
+        ],
+        dtype=np.float32,
+    )
+    ocr_lines = [
+        _make_box_line("Expr", 5, 5, 80, 25),
+        _make_box_line("Flag", 115, 5, 80, 25),
+        _make_box_line("a<b & c", 5, 55, 80, 25),
+        _make_box_line("&copy;", 115, 55, 80, 25),
+    ]
+    ocr_boxes = [[ln.rect[0], ln.rect[1], ln.rect[0] + ln.rect[2], ln.rect[1] + ln.rect[3]] for ln in ocr_lines]
+    built_html = _match_cells_and_build_html(tokens, bboxes, ocr_boxes, ocr_lines)
+    md, n_cells = html_table_to_markdown(built_html)
+    assert n_cells == 4
+    assert "| a<b & c | &copy; |" in md
+
+    # 2. Unclosed <td> cells
+    md_unclosed, cnt_unclosed = html_table_to_markdown("<table><tr><td>A<td>B</tr><tr><td>C<td>D</tr></table>")
+    assert cnt_unclosed == 4
+    assert md_unclosed == "| A | B |\n| --- | --- |\n| C | D |"
+
+    # 3. <th>-only table
+    md_th, cnt_th = html_table_to_markdown("<table><tr><th>Col1</th><th>Col2</th></tr></table>")
+    assert cnt_th == 2
+    assert md_th == "| Col1 | Col2 |\n| --- | --- |"
+
+    # 4. Extreme colspan/rowspan capped cleanly & overhanging blank rows trimmed
+    md_cap, cnt_cap = html_table_to_markdown(
+        '<table><tr><td colspan="50000" rowspan="50000">Big</td><td>Right</td></tr></table>'
+    )
+    assert cnt_cap == 65  # 1 row * (64 + 1) cols after trimming overhanging blank rows
+    assert "| Big |" in md_cap and "| Right |" in md_cap
+
+
+def test_whole_page_table_fallback_preserves_headings_and_dark_mode_table(
+    shared_real_manager: OcrManager,
+) -> None:
+    fmt: LayoutTableFormatter = shared_real_manager._table_formatter
+    fmt.ensure_loaded()
+
+    # Fast-return on second ensure_loaded()
+    with patch("ocr_hub.table_markdown.ensure_model_from_url", side_effect=AssertionError("should not re-hash")):
+        lp, tp = fmt.ensure_loaded()
+        assert lp.is_file() and tp.is_file()
+
+    # Build page with heading above, bordered 2x2 table in middle, paragraph below
+    font = load_test_font(size=32)
+    img = Image.new("RGB", (700, 620), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    draw.text((40, 30), "Report Summary Header", fill=(0, 0, 0), font=font)
+    for y in (160, 250, 340):
+        draw.line([(60, y), (620, y)], fill=(0, 0, 0), width=3)
+    for x in (60, 340, 620):
+        draw.line([(x, 160), (x, 340)], fill=(0, 0, 0), width=3)
+    draw.text((80, 185), "Key", fill=(0, 0, 0), font=font)
+    draw.text((360, 185), "Val", fill=(0, 0, 0), font=font)
+    draw.text((80, 275), "Alpha", fill=(0, 0, 0), font=font)
+    draw.text((360, 275), "123", fill=(0, 0, 0), font=font)
+    draw.text((40, 480), "Footer Note Below Table.", fill=(0, 0, 0), font=font)
+    bgr = cv2.cvtColor(np.asarray(img), cv2.COLOR_RGB2BGR)
+
+    lines = [
+        _make_box_line("Report Summary Header", 40, 30, 340, 40),
+        _make_box_line("Key", 80, 185, 80, 40),
+        _make_box_line("Val", 360, 185, 80, 40),
+        _make_box_line("Alpha", 80, 275, 100, 40),
+        _make_box_line("123", 360, 275, 80, 40),
+        _make_box_line("Footer Note Below Table.", 40, 480, 360, 40),
+    ]
+
+    # Force whole-page grid fallback by returning [] from _detect_layout
+    with patch.object(fmt, "_detect_layout", return_value=[]):
+        md_out = fmt.format_page(bgr, lines)
+    assert "Report Summary Header" in md_out
+    assert "Footer Note Below Table." in md_out
+    assert "| Key | Val |" in md_out or "| Alpha | 123 |" in md_out
+
+    # Dark-mode bordered table auto-inverted inside format_page
+    dark_bgr = 255 - bgr
+    md_dark = fmt.format_page(dark_bgr, lines)
+    assert "| --- |" in md_dark
+    assert "Alpha" in md_dark and "123" in md_dark

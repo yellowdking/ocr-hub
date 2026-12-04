@@ -14,5 +14,10 @@ build/
 *.egg-info/
 .env
 .env.*
+!.env.example
+.api_key
+*.tmp
+*.onnx
+models/
 .DS_Store
 Thumbs.db

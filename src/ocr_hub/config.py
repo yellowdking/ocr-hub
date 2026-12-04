@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
+import secrets
 import shutil
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -16,12 +19,18 @@ from pathlib import Path
 from typing import Literal
 
 import onnxruntime as ort
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+with contextlib.suppress(Exception):
+    ort.disable_telemetry_events()
 
 ModelTier = Literal["fast", "accurate"]
 AuthMode = Literal["builtin", "key", "none"]
 
-_USER_AGENT = "ocr-hub/0.6.0"
+_USER_AGENT = "ocr-hub/0.7.0"
+_MAX_MODEL_DOWNLOAD_BYTES = 256 * 1024 * 1024
+_SYNC_LOCK = threading.Lock()
 
 
 class Settings(BaseSettings):
@@ -30,7 +39,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="OCR_", extra="ignore")
 
     host: str = "127.0.0.1"
-    port: int = 18620
+    port: int = Field(default=18620, ge=1, le=65535)
     auth_mode: AuthMode = "builtin"
     api_key: str = ""
     allow_anonymous: bool = False
@@ -38,6 +47,7 @@ class Settings(BaseSettings):
     signature_ttl_seconds: int = 300
     ticket_ttl_seconds: int = 600
     allowed_ips: str = ""
+    trusted_proxies: str = ""
     cors_origins: str = "*"
     web_ui: bool = False
     enable_docs: bool = False
@@ -52,18 +62,29 @@ class Settings(BaseSettings):
     default_model: ModelTier = "fast"
     preload_default: bool = False
     idle_unload_seconds: int = 300
-    max_concurrency: int = 2
-    max_queue: int = 16
-    max_upload_mb: int = 15
-    max_image_side: int = 3840
-    max_pdf_pages: int = 20
+    max_concurrency: int = Field(default=2, ge=1, le=32)
+    max_queue: int = Field(default=16, ge=0, le=512)
+    max_upload_mb: int = Field(default=15, ge=1, le=256)
+    max_batch_mb: int = Field(default=48, ge=1, le=512)
+    max_image_side: int = Field(default=3840, ge=64, le=16384)
+    max_pdf_pages: int = Field(default=20, ge=1, le=500)
     intra_threads: int = 0
     model_dir: str = ""
     auto_orient: bool = True
     enable_slice: bool = True
     pdf_native_text: bool = True
-    pdf_dpi: int = 300
+    pdf_dpi: int = Field(default=300, ge=72, le=600)
     builtin_model_dir: str = ""
+
+
+def resolve_cpu_limit() -> int:
+    """Return available CPU core count respecting Linux sched_getaffinity when present."""
+    if hasattr(os, "sched_getaffinity"):
+        with contextlib.suppress(OSError):
+            affinity = os.sched_getaffinity(0)
+            if affinity:
+                return max(1, len(affinity))
+    return max(1, os.cpu_count() or 1)
 
 
 def get_settings() -> Settings:
@@ -87,75 +108,116 @@ def resolve_builtin_model_dir(builtin_model_dir: str = "") -> Path | None:
     return Path(clean).expanduser().resolve()
 
 
+def _file_sha256(file_path: Path) -> str:
+    digest = hashlib.sha256()
+    with file_path.open("rb") as fh:
+        while chunk := fh.read(65536):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def verify_sha256(file_path: Path, expected_sha256: str | None) -> bool:
     """Verify file existence, non-zero size, and optional SHA256 digest."""
     if not file_path.is_file() or file_path.stat().st_size <= 0:
         return False
     if not expected_sha256:
         return True
-    digest = hashlib.sha256()
-    with file_path.open("rb") as fh:
-        while chunk := fh.read(65536):
-            digest.update(chunk)
-    return digest.hexdigest().lower() == expected_sha256.strip().lower()
+    return _file_sha256(file_path).lower() == expected_sha256.strip().lower()
 
 
 def _atomic_write_bytes(target_path: Path, data: bytes) -> None:
-    """Write bytes atomically via a temporary file in the target directory."""
+    """Write bytes atomically via a temporary file, fsync, and os.replace."""
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target_path.with_name(f".{target_path.name}.{os.getpid()}.tmp")
+    tmp_name = f".{target_path.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp"
+    tmp_path = target_path.with_name(tmp_name)
     try:
         with tmp_path.open("wb") as fh:
             fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp_path, target_path)
     finally:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
 
 
 def _atomic_copy_file(src_path: Path, dst_path: Path) -> None:
-    """Copy a file atomically via a temporary file and os.replace."""
+    """Copy a file atomically via a temporary file, fsync, and os.replace."""
     dst_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = dst_path.with_name(f".{dst_path.name}.{os.getpid()}.tmp")
+    tmp_name = f".{dst_path.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp"
+    tmp_path = dst_path.with_name(tmp_name)
     try:
-        shutil.copyfile(src_path, tmp_path)
+        with src_path.open("rb") as src_fh, tmp_path.open("wb") as dst_fh:
+            shutil.copyfileobj(src_fh, dst_fh, length=1024 * 1024)
+            dst_fh.flush()
+            os.fsync(dst_fh.fileno())
         os.replace(tmp_path, dst_path)
     finally:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
 
 
 def sync_builtin_models(effective_dir: Path, builtin_model_dir: str = "") -> None:
-    """Copy pre-baked .onnx/.txt model files from builtin_model_dir if missing in effective_dir."""
+    """Copy pre-baked .onnx/.txt model files from builtin_model_dir if missing or mismatched in effective_dir."""
     builtin_dir = resolve_builtin_model_dir(builtin_model_dir)
     if builtin_dir is None or not builtin_dir.is_dir() or builtin_dir == effective_dir:
         return
 
-    try:
-        effective_dir.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        return
-
-    for src in builtin_dir.iterdir():
-        if not src.is_file() or src.suffix.lower() not in (".onnx", ".txt"):
-            continue
-        dst = effective_dir / src.name
-        if dst.is_file() and dst.stat().st_size > 0:
-            continue
+    with _SYNC_LOCK:
         try:
-            _atomic_copy_file(src, dst)
+            effective_dir.mkdir(parents=True, exist_ok=True)
         except OSError:
-            continue
+            return
+
+        for src in builtin_dir.iterdir():
+            if not src.is_file() or src.suffix.lower() not in (".onnx", ".txt"):
+                continue
+            try:
+                src_size = src.stat().st_size
+            except OSError:
+                continue
+            if src_size <= 0:
+                continue
+            dst = effective_dir / src.name
+            try:
+                if (
+                    dst.is_file()
+                    and dst.stat().st_size == src_size
+                    and _file_sha256(dst) == _file_sha256(src)
+                ):
+                    continue
+            except OSError:
+                pass
+            try:
+                _atomic_copy_file(src, dst)
+            except OSError:
+                continue
 
 
-def _fetch_bytes_with_retries(url: str, *, retries: int = 3, timeout: float = 90.0) -> bytes:
-    """Download bytes from url with User-Agent and exponential backoff retries."""
+def _fetch_bytes_with_retries(
+    url: str,
+    *,
+    retries: int = 3,
+    timeout: float = 90.0,
+    max_bytes: int = _MAX_MODEL_DOWNLOAD_BYTES,
+) -> bytes:
+    """Download bytes from url with User-Agent, size cap, and exponential backoff retries."""
     last_exc: Exception | None = None
     for attempt in range(retries):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.read()
+                content_len = resp.headers.get("Content-Length")
+                if content_len is not None:
+                    with contextlib.suppress(ValueError):
+                        if int(content_len) > max_bytes:
+                            raise ValueError(f"Download exceeds {max_bytes} byte limit: {url}")
+                data = resp.read(max_bytes + 1)
+                if len(data) > max_bytes:
+                    raise ValueError(f"Download exceeds {max_bytes} byte limit: {url}")
+                return data
         except (
             urllib.error.URLError,
             OSError,
@@ -185,19 +247,15 @@ def _check_existing_or_builtin(
     if verify_sha256(target_path, expected_sha256):
         return target_path, target_path
 
-    if target_path.exists():
-        target_path.unlink(missing_ok=True)
+    with contextlib.suppress(OSError):
+        if target_path.exists():
+            target_path.unlink(missing_ok=True)
 
     builtin_dir = resolve_builtin_model_dir(builtin_model_dir)
     if builtin_dir is not None and builtin_dir != effective_dir:
         builtin_path = builtin_dir / filename
         if verify_sha256(builtin_path, expected_sha256):
-            try:
-                _atomic_copy_file(builtin_path, target_path)
-                if verify_sha256(target_path, expected_sha256):
-                    return target_path, target_path
-            except OSError:
-                return builtin_path, target_path
+            return builtin_path, target_path
 
     return None, target_path
 
@@ -262,12 +320,22 @@ def ensure_wheel_model(
                 if item.get("packagetype") == "bdist_wheel" or item_url.endswith(".whl"):
                     wheel_url = item_url
                     break
-            if not wheel_url:
-                raise RuntimeError(f"No wheel URL found in {json_url}")
+            if not wheel_url or not wheel_url.startswith("https://"):
+                raise RuntimeError(f"No valid HTTPS wheel URL found in {json_url}")
 
             wheel_bytes = _fetch_bytes_with_retries(wheel_url, timeout=90.0)
             with zipfile.ZipFile(BytesIO(wheel_bytes)) as zf:
-                data = zf.read(member_path)
+                info = zf.getinfo(member_path)
+                if info.file_size > _MAX_MODEL_DOWNLOAD_BYTES:
+                    raise ValueError(
+                        f"Extracted member {member_path} exceeds {_MAX_MODEL_DOWNLOAD_BYTES} byte limit"
+                    )
+                with zf.open(info, "r") as zfh:
+                    data = zfh.read(_MAX_MODEL_DOWNLOAD_BYTES + 1)
+                if len(data) > _MAX_MODEL_DOWNLOAD_BYTES:
+                    raise ValueError(
+                        f"Extracted member {member_path} exceeds {_MAX_MODEL_DOWNLOAD_BYTES} byte limit"
+                    )
 
             if not data:
                 raise RuntimeError(f"Extracted empty payload for {member_path}")
@@ -301,7 +369,7 @@ def make_ort_session(model_path: Path, intra_threads: int = 0) -> ort.InferenceS
     sess_opt.enable_cpu_mem_arena = False
     sess_opt.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
-    cpu_count = os.cpu_count() or 1
+    cpu_count = resolve_cpu_limit()
     if intra_threads > 0:
         sess_opt.intra_op_num_threads = max(1, min(int(intra_threads), cpu_count))
     else:

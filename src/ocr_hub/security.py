@@ -25,6 +25,7 @@ __all__ = [
     "IpConcurrencyLimiter",
     "IpQuotaLimiter",
     "ReplayCache",
+    "TrustedProxyExtractor",
     "compute_handshake_proof",
     "compute_hmac_signature",
     "derive_session_key",
@@ -70,22 +71,32 @@ def resolve_api_key(settings: Settings) -> tuple[str, Path | None, bool]:
                 return (existing, key_path, False)
 
     generated = "ocr_" + secrets.token_urlsafe(32)
-    tmp_path = base_dir / f".api_key.{os.getpid()}.{secrets.token_hex(4)}.tmp"
-    try:
-        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    for attempt in range(2):
         try:
-            os.write(fd, f"{generated}\n".encode())
-        finally:
-            os.close(fd)
-        with contextlib.suppress(OSError):
-            os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, key_path)
-        with contextlib.suppress(OSError):
-            os.chmod(key_path, 0o600)
-    finally:
-        with contextlib.suppress(OSError):
-            if tmp_path.exists():
-                tmp_path.unlink()
+            fd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                payload = f"{generated}\n".encode()
+                view = memoryview(payload)
+                written = 0
+                while written < len(view):
+                    written += os.write(fd, view[written:])
+            finally:
+                os.close(fd)
+            with contextlib.suppress(OSError):
+                os.chmod(key_path, 0o600)
+            return (generated, key_path, True)
+        except FileExistsError:
+            for _ in range(20):
+                with contextlib.suppress(OSError, UnicodeDecodeError):
+                    existing = key_path.read_text(encoding="utf-8").strip()
+                    if existing:
+                        return (existing, key_path, False)
+                time.sleep(0.01)
+            if attempt == 0:
+                with contextlib.suppress(OSError):
+                    key_path.unlink(missing_ok=True)
+                continue
+            raise RuntimeError(f"Unable to resolve API key at {key_path}")
 
     return (generated, key_path, True)
 
@@ -123,15 +134,24 @@ def is_loopback_ip(ip_str: str | None) -> bool:
     return bool(addr is not None and addr.is_loopback)
 
 
+def _normalize_ipv6_prefix(addr: _IPAddress) -> str:
+    if isinstance(addr, ipaddress.IPv6Address):
+        net = ipaddress.IPv6Network((addr, 64), strict=False)
+        return f"{net.network_address}/64"
+    return str(addr)
+
+
 def _normalize_ticket_ip(ip_str: str | None) -> str:
-    if not ip_str:
-        return "unknown"
+    if not ip_str or not isinstance(ip_str, str):
+        return "uds"
     cleaned = ip_str.strip()
+    if not cleaned:
+        return "uds"
     if cleaned == "testclient":
         return "loopback"
     parsed = _parse_ip(cleaned)
     if parsed is not None:
-        return "loopback" if parsed.is_loopback else str(parsed)
+        return "loopback" if parsed.is_loopback else _normalize_ipv6_prefix(parsed)
     return cleaned
 
 
@@ -231,27 +251,77 @@ def verify_ohp_ticket(
     return (client_nonce, server_nonce, eff_now > exp)
 
 
+def _parse_cidr_networks(raw_cidrs: str) -> tuple[_IPNetwork, ...]:
+    networks: list[_IPNetwork] = []
+    for item in (raw_cidrs or "").split(","):
+        token = item.strip()
+        if not token:
+            continue
+        net = ipaddress.ip_network(token, strict=False)
+        if (
+            isinstance(net, ipaddress.IPv6Network)
+            and net.network_address.ipv4_mapped is not None
+            and net.prefixlen >= 96
+        ):
+            net = ipaddress.IPv4Network(
+                (net.network_address.ipv4_mapped, net.prefixlen - 96),
+                strict=False,
+            )
+        networks.append(net)
+    return tuple(networks)
+
+
+class TrustedProxyExtractor:
+    """Resolve client IP from X-Forwarded-For / X-Real-IP only when peer is a trusted proxy."""
+
+    def __init__(self, raw_cidrs: str) -> None:
+        self._networks: tuple[_IPNetwork, ...] = _parse_cidr_networks(raw_cidrs)
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self._networks)
+
+    def is_trusted(self, ip_str: str | None) -> bool:
+        if not self._networks:
+            return False
+        addr = _parse_ip(ip_str)
+        if addr is None:
+            return False
+        return any(addr.version == net.version and addr in net for net in self._networks)
+
+    def extract(
+        self,
+        peer_ip: str | None,
+        x_forwarded_for: str = "",
+        x_real_ip: str = "",
+    ) -> str | None:
+        if not self._networks or not self.is_trusted(peer_ip):
+            return peer_ip
+
+        if x_forwarded_for:
+            for part in reversed(x_forwarded_for.split(",")):
+                addr = _parse_ip(part)
+                if addr is None:
+                    continue
+                addr_str = str(addr)
+                if not self.is_trusted(addr_str):
+                    return addr_str
+
+        if x_real_ip:
+            real_addr = _parse_ip(x_real_ip)
+            if real_addr is not None:
+                real_str = str(real_addr)
+                if not self.is_trusted(real_str):
+                    return real_str
+
+        return peer_ip
+
+
 class IpAllowlist:
     """CIDR/IP allowlist matcher that always permits loopback addresses."""
 
     def __init__(self, raw_cidrs: str) -> None:
-        networks: list[_IPNetwork] = []
-        for item in (raw_cidrs or "").split(","):
-            token = item.strip()
-            if not token:
-                continue
-            net = ipaddress.ip_network(token, strict=False)
-            if (
-                isinstance(net, ipaddress.IPv6Network)
-                and net.network_address.ipv4_mapped is not None
-                and net.prefixlen >= 96
-            ):
-                net = ipaddress.IPv4Network(
-                    (net.network_address.ipv4_mapped, net.prefixlen - 96),
-                    strict=False,
-                )
-            networks.append(net)
-        self._networks: tuple[_IPNetwork, ...] = tuple(networks)
+        self._networks: tuple[_IPNetwork, ...] = _parse_cidr_networks(raw_cidrs)
 
     @property
     def enabled(self) -> bool:
@@ -269,16 +339,18 @@ class IpAllowlist:
 
 
 def _normalize_client_key(ip_str: str | None) -> str | None:
-    if not ip_str or not isinstance(ip_str, str):
-        return None
+    if ip_str is None or not isinstance(ip_str, str):
+        return "uds"
     cleaned = ip_str.strip()
-    if not cleaned or cleaned == "testclient":
+    if not cleaned:
+        return "uds"
+    if cleaned == "testclient":
         return None
     parsed = _parse_ip(cleaned)
     if parsed is not None:
         if parsed.is_loopback:
             return None
-        return str(parsed)
+        return _normalize_ipv6_prefix(parsed)
     return cleaned
 
 
@@ -330,6 +402,21 @@ class AuthRateLimiter:
                 self._entries.pop(key, None)
             return False
 
+    def _purge_expired_locked(self, now: float) -> int:
+        cutoff = now - self._window_seconds
+        stale_keys: list[str] = []
+        for k, st in self._entries.items():
+            if st.banned_until > now:
+                continue
+            st.banned_until = 0.0
+            while st.failures and st.failures[0] <= cutoff:
+                st.failures.popleft()
+            if not st.failures:
+                stale_keys.append(k)
+        for k in stale_keys:
+            self._entries.pop(k, None)
+        return len(stale_keys)
+
     def record_failure(self, ip_str: str | None) -> bool:
         if self._disabled():
             return False
@@ -347,8 +434,17 @@ class AuthRateLimiter:
                     return True
                 state.banned_until = 0.0
             else:
+                if len(self._entries) >= self._max_tracked_ips:
+                    self._purge_expired_locked(now)
                 while len(self._entries) >= self._max_tracked_ips:
-                    self._entries.popitem(last=False)
+                    evict_key = next(
+                        (k for k, st in self._entries.items() if st.banned_until <= now),
+                        None,
+                    )
+                    if evict_key is not None:
+                        self._entries.pop(evict_key, None)
+                    else:
+                        self._entries.popitem(last=False)
                 state = _IpAuthState()
                 self._entries[key] = state
 
@@ -378,22 +474,8 @@ class AuthRateLimiter:
         if self._disabled():
             return 0
         now = time.monotonic()
-        cutoff = now - self._window_seconds
-        removed = 0
         with self._lock:
-            stale_keys: list[str] = []
-            for key, state in self._entries.items():
-                if state.banned_until > now:
-                    continue
-                state.banned_until = 0.0
-                while state.failures and state.failures[0] <= cutoff:
-                    state.failures.popleft()
-                if not state.failures:
-                    stale_keys.append(key)
-            for key in stale_keys:
-                self._entries.pop(key, None)
-                removed += 1
-        return removed
+            return self._purge_expired_locked(now)
 
 
 @dataclass(slots=True)
@@ -614,7 +696,7 @@ def verify_hmac_signature(
     if not isinstance(signature, str):
         return False
     clean_sig = signature.strip().lower()
-    if not clean_sig or not all(ch in _HEX_CHARS for ch in clean_sig):
+    if len(clean_sig) != 64 or not all(ch in _HEX_CHARS for ch in clean_sig):
         return False
 
     expected = compute_hmac_signature(
@@ -629,5 +711,6 @@ def verify_hmac_signature(
         return False
 
     if replay_cache is not None:
-        return replay_cache.check_and_store(f"{ts}:{clean_nonce}")
+        secret_scope = hashlib.sha256(secret.encode("utf-8")).hexdigest()[:16]
+        return replay_cache.check_and_store(f"{secret_scope}:{ts}:{clean_nonce}")
     return True

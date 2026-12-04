@@ -22,7 +22,17 @@ from ocr_hub.cli import create_loopback_proxy_server
 from ocr_hub.cli import main as cli_main
 from ocr_hub.client import compute_handshake_proof, derive_session_key
 from ocr_hub.config import Settings
-from ocr_hub.security import AuthRateLimiter, IpQuotaLimiter, ReplayCache, compute_hmac_signature
+from ocr_hub.security import (
+    AuthRateLimiter,
+    IpQuotaLimiter,
+    ReplayCache,
+    TrustedProxyExtractor,
+    compute_hmac_signature,
+    issue_ohp_ticket,
+    resolve_api_key,
+    verify_hmac_signature,
+    verify_ohp_ticket,
+)
 
 
 def _sign_headers(
@@ -351,3 +361,230 @@ def test_ip_allowlist_rate_limiter_and_cache_purge() -> None:
     for st in rl._entries.values():
         st.failures = type(st.failures)([time.monotonic() - 5.0])
     assert rl.purge_expired() == 1
+
+
+def test_handshake_blocked_in_key_mode_and_does_not_reset_failures() -> None:
+    key_cfg = Settings(api_key="strict-key", auth_max_failures=3, auth_ban_seconds=600)
+    key_app = create_app(settings=key_cfg, manager=StubOcrManager(key_cfg))
+    c_nonce = secrets.token_hex(16)
+    ts = int(time.time())
+    proof = compute_handshake_proof(ts, c_nonce, "ocr-hub-sdk/1")
+
+    with TestClient(key_app, client=("198.51.100.21", 50000)) as client:
+        r_hs = client.post(
+            "/v1/handshake",
+            json={"client_nonce": c_nonce, "ts": ts, "client": "ocr-hub-sdk/1"},
+            headers={"X-OCR-Proof": proof},
+        )
+        assert r_hs.status_code == 403
+        assert r_hs.json()["detail"] == "未启用握手"
+
+    # In builtin mode, valid /v1/handshake MUST NOT reset AuthRateLimiter failures
+    bi_cfg = Settings(auth_max_failures=3, auth_ban_seconds=600)
+    bi_app = create_app(settings=bi_cfg, manager=StubOcrManager(bi_cfg))
+    with TestClient(bi_app, client=("198.51.100.22", 50000)) as caller:
+        assert caller.get("/v1/models").status_code == 401
+        assert caller.get("/v1/models").status_code == 401
+        _ohp_handshake_in_testclient(caller)
+        assert caller.get("/v1/models").status_code == 401
+        assert caller.get("/health").status_code == 429
+
+
+def test_ipv6_slash64_ban_protection_uds_and_active_ban_eviction_guard() -> None:
+    rl = AuthRateLimiter(max_failures=2, ban_seconds=600, max_tracked_ips=4)
+    # Different /128 addresses in the same IPv6 /64 share one rate-limit bucket
+    assert rl.record_failure("2001:db8:1:2::1") is False
+    assert rl.record_failure("2001:db8:1:2::9999") is True
+    assert rl.is_banned("2001:db8:1:2::abcd") is True
+
+    # Flood unbanned entries beyond max_tracked_ips=4: active ban must NOT be evicted
+    for i in range(1, 12):
+        rl.record_failure(f"198.51.100.{i}")
+    assert rl.is_banned("2001:db8:1:2::1") is True
+
+    # Missing client IP (Unix domain socket) must NEVER be treated as exempt loopback
+    assert rl.record_failure(None) is False
+    assert rl.record_failure(None) is True
+    assert rl.is_banned(None) is True
+
+    # Ticket binding treats UDS as distinct from loopback and binds IPv6 at /64
+    sec = b"k" * 32
+    exp = int(time.time()) + 300
+    t_uds = issue_ohp_ticket(sec, client_nonce="a" * 16, server_nonce="b" * 16, exp=exp, client_ip=None)
+    assert verify_ohp_ticket(sec, t_uds, client_ip=None) is not None
+    assert verify_ohp_ticket(sec, t_uds, client_ip="127.0.0.1") is None
+
+    t_v6 = issue_ohp_ticket(
+        sec,
+        client_nonce="a" * 16,
+        server_nonce="b" * 16,
+        exp=exp,
+        client_ip="2001:db8:aa:bb::1",
+    )
+    assert verify_ohp_ticket(sec, t_v6, client_ip="2001:db8:aa:bb::2") is not None
+    assert verify_ohp_ticket(sec, t_v6, client_ip="2001:db8:aa:bc::1") is None
+
+
+def test_replay_cache_2x_ttl_window_secret_scope_and_server_time_header() -> None:
+    secret = "hmac-lts-secret"
+    cfg = Settings(api_key=secret, require_signature=True, signature_ttl_seconds=60)
+    app = create_app(settings=cfg, manager=StubOcrManager(cfg))
+    assert app.state.replay_cache._ttl_seconds == 125
+
+    # Direct verification of [ttl, 2*ttl] window + secret scoping + 64-hex check
+    rc = ReplayCache(ttl_seconds=125)
+    t0 = 1_700_000_000
+    ts_ahead = str(t0 + 50)
+    nonce = "fixed-nonce-2x-ttl"
+    sig_a = compute_hmac_signature("secret-a", ts_ahead, nonce, "GET", "/v1/models", b"")
+    sig_b = compute_hmac_signature("secret-b", ts_ahead, nonce, "GET", "/v1/models", b"")
+
+    assert verify_hmac_signature(
+        "secret-a",
+        timestamp=ts_ahead,
+        nonce=nonce,
+        signature=sig_a,
+        method="GET",
+        path_with_query="/v1/models",
+        body=b"",
+        ttl_seconds=60,
+        replay_cache=rc,
+        now_ts=t0,
+    )
+    # Same (ts, nonce) with different secret is distinct in ReplayCache
+    assert verify_hmac_signature(
+        "secret-b",
+        timestamp=ts_ahead,
+        nonce=nonce,
+        signature=sig_b,
+        method="GET",
+        path_with_query="/v1/models",
+        body=b"",
+        ttl_seconds=60,
+        replay_cache=rc,
+        now_ts=t0,
+    )
+    # Replaying secret-a at t0 + 90 (inside [ttl, 2*ttl]) is still rejected
+    assert (
+        verify_hmac_signature(
+            "secret-a",
+            timestamp=ts_ahead,
+            nonce=nonce,
+            signature=sig_a,
+            method="GET",
+            path_with_query="/v1/models",
+            body=b"",
+            ttl_seconds=60,
+            replay_cache=rc,
+            now_ts=t0 + 90,
+        )
+        is False
+    )
+
+    # 401 signature/timestamp failure returns X-OCR-Server-Time header
+    with TestClient(app, client=("198.51.100.31", 50000)) as client:
+        stale_ts = str(int(time.time()) - 900)
+        hdrs = _sign_headers(secret, "GET", "/v1/models", b"", timestamp=stale_ts)
+        r_stale = client.get("/v1/models", headers=hdrs)
+        assert r_stale.status_code == 401
+        assert "X-OCR-Server-Time" in r_stale.headers
+        assert abs(int(r_stale.headers["X-OCR-Server-Time"]) - int(time.time())) <= 10
+
+
+def test_trusted_proxies_xff_extraction_and_root_path_hmac() -> None:
+    extractor = TrustedProxyExtractor("10.0.0.0/8, 172.18.0.1")
+    assert (
+        extractor.extract("10.0.0.5", "198.51.100.9, 203.0.113.7, 10.0.0.2")
+        == "203.0.113.7"
+    )
+    assert extractor.extract("10.0.0.5", "", "203.0.113.8") == "203.0.113.8"
+    assert extractor.extract("198.51.100.5", "203.0.113.7") == "198.51.100.5"
+
+    secret = "proxy-secret-key"
+    cfg = Settings(
+        api_key=secret,
+        require_signature=True,
+        trusted_proxies="10.0.0.0/8",
+        allowed_ips="203.0.113.0/24",
+    )
+    app = create_app(settings=cfg, manager=StubOcrManager(cfg))
+
+    with TestClient(app, client=("10.0.0.5", 50000), root_path="/ocr") as trusted_proxy:
+        r_denied = trusted_proxy.get(
+            "/v1/models",
+            headers={
+                "X-Forwarded-For": "198.51.100.4",
+                **_sign_headers(secret, "GET", "/v1/models", b""),
+            },
+        )
+        assert r_denied.status_code == 403
+        # CORS headers are preserved on 403/429 security-gate rejections
+        r_cors_denied = trusted_proxy.get(
+            "/v1/models",
+            headers={
+                "Origin": "https://app.example.com",
+                "X-Forwarded-For": "198.51.100.4",
+            },
+        )
+        assert r_cors_denied.status_code == 403
+        assert r_cors_denied.headers.get("access-control-allow-origin") == "*"
+
+        r_ok = trusted_proxy.get(
+            "/v1/models",
+            headers={
+                "X-Forwarded-For": "203.0.113.55, 10.0.0.9",
+                **_sign_headers(secret, "GET", "/v1/models", b""),
+            },
+        )
+        assert r_ok.status_code == 200
+
+    # Untrusted peer cannot spoof X-Forwarded-For
+    with TestClient(app, client=("198.51.100.88", 50000)) as untrusted_peer:
+        r_spoof = untrusted_peer.get(
+            "/v1/models",
+            headers={"X-Forwarded-For": "203.0.113.55"},
+        )
+        assert r_spoof.status_code == 403
+
+
+def test_internal_server_secret_shared_tickets_and_atomic_resolve_api_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shared_hex = secrets.token_hex(32)
+    monkeypatch.setenv("OCR_INTERNAL_SERVER_SECRET", shared_hex)
+
+    cfg = Settings(model_dir=str(tmp_path))
+    app1 = create_app(settings=cfg, manager=StubOcrManager(cfg))
+    app2 = create_app(settings=cfg, manager=StubOcrManager(cfg))
+    assert app1.state.server_secret == bytes.fromhex(shared_hex)
+    assert app1.state.server_secret == app2.state.server_secret
+
+    with TestClient(app1, client=("198.51.100.70", 50000)) as c1:
+        ticket, skey = _ohp_handshake_in_testclient(c1)
+
+    with TestClient(app2, client=("198.51.100.70", 50000)) as c2:
+        r = c2.get("/v1/models", headers=_sign_headers(skey, "GET", "/v1/models", b"", ticket=ticket))
+        assert r.status_code == 200
+
+    # Atomic key creation: calling resolve_api_key concurrently creates one stable key
+    key_dir = tmp_path / "keyrace"
+    key_cfg = Settings(auth_mode="key", model_dir=str(key_dir))
+    results: list[tuple[str, bool]] = []
+    lock = threading.Lock()
+
+    def _worker() -> None:
+        k, _, created = resolve_api_key(key_cfg)
+        with lock:
+            results.append((k, created))
+
+    threads = [threading.Thread(target=_worker) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+
+    keys = {k for k, _ in results}
+    created_flags = [c for _, c in results]
+    assert len(keys) == 1
+    assert created_flags.count(True) == 1

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
+import struct
 from collections.abc import Sequence
 from dataclasses import dataclass
 from io import BytesIO
@@ -61,8 +63,17 @@ class PreparedImage:
     def map_box(self, raw_box: Sequence[Sequence[float]] | np.ndarray) -> tuple[list[list[float]], list[int]]:
         """Map a 4-point polygon from prepared image space back to original pixel space."""
         pts = np.asarray(raw_box, dtype=np.float64)
-        if pts.shape != (4, 2):
-            pts = pts.reshape(4, 2)
+        if pts.ndim != 2 or pts.shape[1] != 2 or pts.shape[0] == 0:
+            raise InvalidImageError(f"Unexpected box shape: {pts.shape}")
+        if pts.shape[0] != 4:
+            min_x = float(np.min(pts[:, 0]))
+            min_y = float(np.min(pts[:, 1]))
+            max_x = float(np.max(pts[:, 0]))
+            max_y = float(np.max(pts[:, 1]))
+            pts = np.array(
+                [[min_x, min_y], [max_x, min_y], [max_x, max_y], [min_x, max_y]],
+                dtype=np.float64,
+            )
 
         mapped: list[list[float]] = []
         for px, py in pts:
@@ -77,16 +88,47 @@ class PreparedImage:
 
         xs = [pt[0] for pt in mapped]
         ys = [pt[1] for pt in mapped]
-        x_min = max(0, min(self.orig_width, math.floor(min(xs))))
-        y_min = max(0, min(self.orig_height, math.floor(min(ys))))
-        x_max = max(x_min, min(self.orig_width, math.ceil(max(xs))))
-        y_max = max(y_min, min(self.orig_height, math.ceil(max(ys))))
+        x_min = max(0, min(max(0, self.orig_width - 1), math.floor(min(xs))))
+        y_min = max(0, min(max(0, self.orig_height - 1), math.floor(min(ys))))
+        x_max = max(x_min + 1, min(max(1, self.orig_width), math.ceil(max(xs))))
+        y_max = max(y_min + 1, min(max(1, self.orig_height), math.ceil(max(ys))))
         rect = [x_min, y_min, x_max - x_min, y_max - y_min]
         return mapped, rect
 
 
 def _composite_to_rgb(img: Image.Image) -> Image.Image:
     """Composite transparent images onto white RGB, auto-inverting pure light-ink-on-transparent sketches."""
+    if img.mode.startswith(("I", "F")):
+        arr_f = np.asarray(img, dtype=np.float32)
+        trans_mask: np.ndarray | None = None
+        trans_val = img.info.get("transparency")
+        if isinstance(trans_val, (int, float)) and not isinstance(trans_val, bool):
+            t_f = float(trans_val)
+            if math.isfinite(t_f):
+                trans_mask = arr_f == t_f
+
+        finite_mask = np.isfinite(arr_f)
+        if np.any(finite_mask):
+            finite_vals = arr_f[finite_mask]
+            min_v = float(np.min(finite_vals))
+            max_v = float(np.max(finite_vals))
+        else:
+            min_v = 0.0
+            max_v = 0.0
+
+        arr_f = np.nan_to_num(arr_f, nan=255.0, posinf=255.0, neginf=0.0)
+        if img.mode == "F" and 0.0 < max_v <= 1.0 and min_v >= 0.0:
+            arr_f = np.where(finite_mask, arr_f * 255.0, arr_f)
+        elif img.mode.startswith("I;16") and max_v <= 65535.0:
+            arr_f = np.where(finite_mask, arr_f * (255.0 / 65535.0), arr_f)
+        elif max_v > 255.0:
+            arr_f = np.where(finite_mask, arr_f * (255.0 / max_v), arr_f)
+
+        if trans_mask is not None:
+            arr_f = np.where(trans_mask, 255.0, arr_f)
+        arr_u8 = np.clip(arr_f, 0.0, 255.0).astype(np.uint8)
+        return Image.fromarray(arr_u8, mode="L").convert("RGB")
+
     has_alpha = (
         img.mode in ("RGBA", "LA", "PA", "RGBa", "La")
         or "transparency" in img.info
@@ -100,24 +142,21 @@ def _composite_to_rgb(img: Image.Image) -> Image.Image:
         opaque_px = int(np.count_nonzero(opaque_mask))
 
         # Detect light/white strokes drawn on a transparent dark-mode canvas
-        if total_px > 0 and 0 < opaque_px < int(total_px * 0.85):
+        if total_px > 0 and 0 < opaque_px < int(total_px * 0.45):
             fg_rgb = arr[:, :, :3][opaque_mask].astype(np.float32)
             lum = 0.299 * fg_rgb[:, 0] + 0.587 * fg_rgb[:, 1] + 0.114 * fg_rgb[:, 2]
-            if float(np.mean(lum)) > 215.0 and float(np.percentile(lum, 10)) > 190.0:
+            if (
+                float(np.mean(lum)) > 215.0
+                and float(np.percentile(lum, 10)) > 190.0
+                and float(np.mean(lum < 100.0)) < 0.002
+                and float(np.percentile(lum, 2)) > 150.0
+            ):
                 black_bg = Image.new("RGBA", rgba.size, (0, 0, 0, 255))
                 on_black = Image.alpha_composite(black_bg, rgba).convert("RGB")
                 return ImageOps.invert(on_black)
 
         white_bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
         return Image.alpha_composite(white_bg, rgba).convert("RGB")
-
-    if img.mode in ("I", "I;16", "I;16L", "I;16B", "F"):
-        arr_f = np.asarray(img, dtype=np.float32)
-        max_v = float(np.max(arr_f)) if arr_f.size else 0.0
-        if max_v > 255.0:
-            arr_f = arr_f * (255.0 / max_v)
-        arr_u8 = np.clip(arr_f, 0.0, 255.0).astype(np.uint8)
-        return Image.fromarray(arr_u8, mode="L").convert("RGB")
 
     if img.mode != "RGB":
         return img.convert("RGB")
@@ -155,13 +194,31 @@ def decode_image_bytes(data: bytes) -> Image.Image:
 
     try:
         with Image.open(BytesIO(data)) as raw_img:
+            if (
+                raw_img.width <= 0
+                or raw_img.height <= 0
+                or max(raw_img.width, raw_img.height) > 32768
+                or (raw_img.width * raw_img.height) > 36_000_000
+            ):
+                raise InvalidImageError("图像尺寸过大")
             raw_img.load()
-            transposed = ImageOps.exif_transpose(raw_img)
-            img = transposed if transposed is not None else raw_img
-            rgb = _composite_to_rgb(img)
+            with contextlib.suppress(Exception):
+                ImageOps.exif_transpose(raw_img, in_place=True)
+            rgb = _composite_to_rgb(raw_img)
     except InvalidImageError:
         raise
-    except (UnidentifiedImageError, OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+    except (
+        UnidentifiedImageError,
+        OSError,
+        ValueError,
+        SyntaxError,
+        EOFError,
+        OverflowError,
+        ZeroDivisionError,
+        struct.error,
+        Image.DecompressionBombError,
+        Image.DecompressionBombWarning,
+    ) as exc:
         raise InvalidImageError(f"Failed to decode image bytes: {exc}") from exc
 
     if rgb.width <= 0 or rgb.height <= 0:
@@ -183,7 +240,11 @@ def validate_and_crop_roi(
     roi: Sequence[int] | None,
 ) -> tuple[np.ndarray, int, int]:
     """Validate optional [x, y, w, h] ROI and return (cropped_bgr, x, y)."""
+    if bgr.ndim < 2:
+        raise InvalidImageError("Image must have at least 2 dimensions")
     orig_h, orig_w = bgr.shape[:2]
+    if orig_h <= 0 or orig_w <= 0:
+        raise InvalidImageError("Image has non-positive dimensions")
     if roi is None:
         return bgr, 0, 0
 
@@ -248,8 +309,8 @@ def prepare_bgr_image(
     invert_dark: bool = True,
 ) -> PreparedImage:
     """Apply optional ROI crop, dark-mode inversion, max-side clamping, and white padding."""
-    orig_h, orig_w = bgr.shape[:2]
     cropped, crop_x, crop_y = validate_and_crop_roi(bgr, roi)
+    orig_h, orig_w = bgr.shape[:2]
     crop_h, crop_w = cropped.shape[:2]
 
     if not preprocess:
@@ -448,53 +509,70 @@ def join_row_segments(row: Sequence[LineResult], *, skew_theta: float | None = N
     return "".join(parts)
 
 
-def group_visual_lines(lines: Sequence[LineResult]) -> list[list[LineResult]]:
+@dataclass(slots=True)
+class _VisualGroup:
+    y_top: float
+    y_bottom: float
+    sum_top: float
+    sum_bottom: float
+    members: list[tuple[LineResult, float]]
+
+
+def group_visual_lines(
+    lines: Sequence[LineResult],
+    *,
+    skew_theta: float | None = None,
+) -> list[list[LineResult]]:
     """Group LineResults into visual horizontal rows (>50% vertical overlap in deskewed frame)."""
     if not lines:
         return []
 
-    theta = _estimate_skew_theta(lines)
+    theta = _estimate_skew_theta(lines) if skew_theta is None else float(skew_theta)
     indexed = [(item, *_projected_span(item, theta)) for item in lines]
     # Sort initially by projected vertical center, then projected left x
     indexed.sort(key=lambda t: (0.5 * (t[3] + t[4]), t[1]))
 
-    groups: list[dict[str, object]] = []
+    groups: list[_VisualGroup] = []
     for item, x_left, _x_right, y_top, y_bottom, height in indexed:
         best_idx = -1
         best_ratio = 0.0
         for idx, grp in enumerate(groups):
-            g_top = float(grp["y_top"])
-            g_bottom = float(grp["y_bottom"])
+            g_top = grp.y_top
+            g_bottom = grp.y_bottom
             g_height = max(1e-6, g_bottom - g_top)
-            overlap = max(0.0, min(g_bottom, y_bottom) - max(g_top, y_top))
             min_h = min(g_height, height)
-            ratio = overlap / min_h if min_h > 0 else 0.0
+            if min_h <= 0.0 or max(g_height, height) > 3.0 * min_h:
+                continue
+            overlap = max(0.0, min(g_bottom, y_bottom) - max(g_top, y_top))
+            ratio = overlap / min_h
             if ratio > 0.5 and ratio > best_ratio:
                 best_ratio = ratio
                 best_idx = idx
 
         if best_idx >= 0:
             grp = groups[best_idx]
-            members: list[tuple[LineResult, float, float, float]] = grp["members"]  # type: ignore[assignment]
-            members.append((item, x_left, y_top, y_bottom))
-            n = float(len(members))
-            grp["y_top"] = sum(m[2] for m in members) / n
-            grp["y_bottom"] = sum(m[3] for m in members) / n
+            grp.members.append((item, x_left))
+            grp.sum_top += y_top
+            grp.sum_bottom += y_bottom
+            n = float(len(grp.members))
+            grp.y_top = grp.sum_top / n
+            grp.y_bottom = grp.sum_bottom / n
         else:
             groups.append(
-                {
-                    "y_top": y_top,
-                    "y_bottom": y_bottom,
-                    "members": [(item, x_left, y_top, y_bottom)],
-                }
+                _VisualGroup(
+                    y_top=y_top,
+                    y_bottom=y_bottom,
+                    sum_top=y_top,
+                    sum_bottom=y_bottom,
+                    members=[(item, x_left)],
+                )
             )
 
-    groups.sort(key=lambda g: float(g["y_top"]))
+    groups.sort(key=lambda g: g.y_top)
     result: list[list[LineResult]] = []
     for grp in groups:
-        members = grp["members"]  # type: ignore[assignment]
-        members.sort(key=lambda m: m[1])
-        result.append([m[0] for m in members])
+        grp.members.sort(key=lambda m: m[1])
+        result.append([m[0] for m in grp.members])
     return result
 
 
@@ -506,7 +584,7 @@ def sort_reading_order(lines: Sequence[LineResult]) -> list[LineResult]:
 def sort_lines_reading_order(lines: Sequence[LineResult]) -> tuple[list[LineResult], str]:
     """Sort LineResults in reading order and build CJK-aware joined page text."""
     theta = _estimate_skew_theta(lines)
-    grouped = group_visual_lines(lines)
+    grouped = group_visual_lines(lines, skew_theta=theta)
     ordered = [seg for row in grouped for seg in row]
     text = "\n".join(join_row_segments(row, skew_theta=theta) for row in grouped)
     return ordered, text

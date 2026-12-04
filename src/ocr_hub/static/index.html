@@ -313,6 +313,11 @@
   let busy = false;
   let baseState = { text: "待机", kind: "" };
   let ohpSession = null;
+  let ohpPromise = null;
+  let keyClockOffset = 0;
+  let activeReqId = 0;
+  let activeAbort = null;
+  let copyTimer = null;
 
   const OHP_KEY = "ocr-hub-protocol-v1:9f4c2e7a1b8d3065e4a9c7d2f1803b56";
 
@@ -333,7 +338,7 @@
       0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19
     ]);
     const bitLen = msgBytes.length * 8;
-    const padLen = ((msgBytes.length + 9 + 63) & ~63);
+    const padLen = Math.ceil((msgBytes.length + 9) / 64) * 64;
     const buf = new Uint8Array(padLen);
     buf.set(msgBytes);
     buf[msgBytes.length] = 0x80;
@@ -396,43 +401,90 @@
     return toHex(sha256Bytes(outer));
   }
 
-  async function getOhpSession(force = false, offset = 0) {
+  async function getOhpSession(force = false, offset = 0, signal = undefined) {
     if (!force && ohpSession && Date.now() < ohpSession.expMs - 60000) return ohpSession;
-    const cNonce = randHex(16);
-    const ts = Math.floor(Date.now() / 1000) + offset;
-    const proof = hmacHex(OHP_KEY, `OHP-v1|handshake|${ts}|${cNonce}|ocr-web/1`);
-    const resp = await fetch("/v1/handshake", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-OCR-Proof": proof },
-      body: JSON.stringify({ client_nonce: cNonce, ts, client: "ocr-web/1" }),
-    });
-    if (resp.status === 409 && offset === 0) {
-      const err = await resp.json();
-      if (err && typeof err.server_time === "number") {
-        return getOhpSession(true, err.server_time - Math.floor(Date.now() / 1000));
+    if (!force && ohpPromise) return ohpPromise;
+    const task = (async () => {
+      const cNonce = randHex(16);
+      const ts = Math.floor(Date.now() / 1000) + offset;
+      const proof = hmacHex(OHP_KEY, `OHP-v1|handshake|${ts}|${cNonce}|ocr-web/1`);
+      const resp = await fetch("/v1/handshake", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-OCR-Proof": proof },
+        body: JSON.stringify({ client_nonce: cNonce, ts, client: "ocr-web/1" }),
+        signal,
+      });
+      if (resp.status === 401 || resp.status === 403) {
+        const err = new Error("handshake_disabled");
+        err.status = resp.status;
+        throw err;
       }
-    }
-    if (!resp.ok) throw new Error("handshake");
-    const d = await resp.json();
-    const srvOffset = typeof d.server_time === "number" ? d.server_time - Math.floor(Date.now() / 1000) : offset;
-    ohpSession = {
-      ticket: d.ticket,
-      sessionKey: hmacHex(OHP_KEY, `OHP-v1|session|${cNonce}|${d.server_nonce}`),
-      expMs: Date.now() + (d.expires_in || 600) * 1000,
-      offset: srvOffset,
-    };
-    return ohpSession;
+      if (resp.status === 409 && offset === 0) {
+        const err = await resp.json().catch(() => null);
+        if (err && typeof err.server_time === "number") {
+          ohpPromise = null;
+          return getOhpSession(true, err.server_time - Math.floor(Date.now() / 1000), signal);
+        }
+      }
+      if (!resp.ok) throw new Error("handshake");
+      const d = await resp.json();
+      const srvOffset = typeof d.server_time === "number" ? d.server_time - Math.floor(Date.now() / 1000) : offset;
+      ohpSession = {
+        ticket: d.ticket,
+        sessionKey: hmacHex(OHP_KEY, `OHP-v1|session|${cNonce}|${d.server_nonce}`),
+        expMs: Date.now() + (d.expires_in || 600) * 1000,
+        offset: srvOffset,
+      };
+      return ohpSession;
+    })().finally(() => {
+      if (ohpPromise === task) ohpPromise = null;
+    });
+    if (!force) ohpPromise = task;
+    return task;
   }
 
-  async function signedFetch(pathWithQuery, method, bodyBytes, contentType) {
+  async function signedFetch(pathWithQuery, method, bodyBytes, contentType, signal = undefined) {
     const key = apiKeyEl.value.trim();
     if (key) {
-      const hdrs = { "X-API-Key": key };
-      if (contentType) hdrs["Content-Type"] = contentType;
-      return fetch(pathWithQuery, { method, headers: hdrs, body: method === "GET" ? undefined : bodyBytes });
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const ts = String(Math.floor(Date.now() / 1000) + keyClockOffset);
+        const nonce = randHex(12);
+        const bodyHash = toHex(sha256Bytes(bodyBytes || new Uint8Array(0)));
+        const sig = hmacHex(key, `${ts}\n${nonce}\n${method.toUpperCase()}\n${pathWithQuery}\n${bodyHash}`);
+        const hdrs = {
+          "X-OCR-Timestamp": ts,
+          "X-OCR-Nonce": nonce,
+          "X-OCR-Signature": sig,
+        };
+        if (contentType) hdrs["Content-Type"] = contentType;
+        const resp = await fetch(pathWithQuery, {
+          method,
+          headers: hdrs,
+          body: method === "GET" ? undefined : bodyBytes,
+          signal,
+        });
+        if (resp.status === 401 && attempt === 0) {
+          const srvTimeRaw = resp.headers.get("X-OCR-Server-Time");
+          const srvTime = srvTimeRaw ? Number(srvTimeRaw) : NaN;
+          if (Number.isFinite(srvTime)) {
+            keyClockOffset = Math.round(srvTime) - Math.floor(Date.now() / 1000);
+            continue;
+          }
+        }
+        return resp;
+      }
+      throw new Error("auth");
     }
     for (let attempt = 0; attempt < 2; attempt++) {
-      const sess = await getOhpSession(attempt > 0);
+      let sess;
+      try {
+        sess = await getOhpSession(attempt > 0, 0, signal);
+      } catch (err) {
+        if (err && err.message === "handshake_disabled") {
+          return new Response(null, { status: 401 });
+        }
+        throw err;
+      }
       const ts = String(Math.floor(Date.now() / 1000) + sess.offset);
       const nonce = randHex(12);
       const bodyHash = toHex(sha256Bytes(bodyBytes || new Uint8Array(0)));
@@ -444,7 +496,12 @@
         "X-OCR-Signature": sig,
       };
       if (contentType) hdrs["Content-Type"] = contentType;
-      const resp = await fetch(pathWithQuery, { method, headers: hdrs, body: method === "GET" ? undefined : bodyBytes });
+      const resp = await fetch(pathWithQuery, {
+        method,
+        headers: hdrs,
+        body: method === "GET" ? undefined : bodyBytes,
+        signal,
+      });
       if (resp.status === 401 && attempt === 0) { ohpSession = null; continue; }
       return resp;
     }
@@ -457,6 +514,10 @@
   }
 
   function setStatus(text, kind = "") {
+    if (copyTimer !== null) {
+      clearTimeout(copyTimer);
+      copyTimer = null;
+    }
     statusEl.textContent = text;
     if (kind) {
       statusEl.dataset.state = kind;
@@ -465,22 +526,26 @@
     }
   }
 
-  function authHeaders() {
-    const key = apiKeyEl.value.trim();
-    return key ? { "X-API-Key": key } : {};
-  }
-
   async function checkHealth() {
     try {
-      const resp = await fetch("/v1/health");
-      if (!resp.ok) throw new Error();
-      const data = await resp.json();
+      const pingResp = await fetch("/health");
+      if (!pingResp.ok) throw new Error();
+      const healthResp = await signedFetch("/v1/health", "GET", new Uint8Array(0), "");
+      if (healthResp.status === 401) {
+        apiKeyEl.hidden = false;
+        baseState = { text: "待机", kind: "" };
+        setStatus("待机");
+        return;
+      }
+      if (healthResp.status === 429) {
+        baseState = { text: "请求受限", kind: "err" };
+        setStatus("请求受限", "err");
+        return;
+      }
+      if (!healthResp.ok) throw new Error();
+      const data = await healthResp.json();
       baseState = data.model_loaded ? { text: "已就绪", kind: "ok" } : { text: "待机", kind: "" };
       setStatus(baseState.text, baseState.kind);
-      const modResp = await signedFetch("/v1/models", "GET", new Uint8Array(0), "");
-      if (modResp.status === 401) {
-        apiKeyEl.hidden = false;
-      }
     } catch {
       baseState = { text: "连接失败", kind: "err" };
       setStatus("连接失败", "err");
@@ -527,15 +592,27 @@
   }
 
   async function runOcr() {
-    if (!currentFile || busy) return;
+    if (!currentFile) return;
+    if (activeAbort) activeAbort.abort();
+    const reqId = ++activeReqId;
+    const controller = new AbortController();
+    activeAbort = controller;
     busy = true;
     runBtn.disabled = true;
     setStatus("识别中", "busy");
 
     try {
       const rawBytes = new Uint8Array(await currentFile.arrayBuffer());
+      if (reqId !== activeReqId) return;
       const path = `/v1/ocr?model=${encodeURIComponent(currentModel)}`;
-      const resp = await signedFetch(path, "POST", rawBytes, currentFile.type || "application/octet-stream");
+      const resp = await signedFetch(
+        path,
+        "POST",
+        rawBytes,
+        currentFile.type || "application/octet-stream",
+        controller.signal,
+      );
+      if (reqId !== activeReqId) return;
       if (resp.status === 401) {
         apiKeyEl.hidden = false;
         apiKeyEl.focus();
@@ -547,7 +624,9 @@
         return;
       }
       if (resp.status === 429) {
-        setStatus("队列已满", "err");
+        const errBody = await resp.json().catch(() => null);
+        if (reqId !== activeReqId) return;
+        setStatus((errBody && errBody.detail) || "请求受限", "err");
         return;
       }
       if (!resp.ok) {
@@ -555,6 +634,7 @@
         return;
       }
       const data = await resp.json();
+      if (reqId !== activeReqId) return;
       resultText.value = data.text || "";
       lastLines = Array.isArray(data.lines) ? data.lines : [];
       lastMeta = data.meta || null;
@@ -564,16 +644,26 @@
         : 0;
       baseState = { text: "已就绪", kind: "ok" };
       setStatus(`耗时 ${ms}ms`, "ok");
-    } catch {
+    } catch (err) {
+      if (reqId !== activeReqId || (err && err.name === "AbortError")) return;
       setStatus("连接失败", "err");
     } finally {
-      busy = false;
-      runBtn.disabled = !currentFile;
+      if (reqId === activeReqId) {
+        busy = false;
+        activeAbort = null;
+        runBtn.disabled = !currentFile;
+      }
     }
   }
 
   function loadFile(file) {
     if (!file) return;
+    activeReqId++;
+    if (activeAbort) {
+      activeAbort.abort();
+      activeAbort = null;
+    }
+    busy = false;
     currentFile = file;
     lastLines = [];
     lastMeta = null;
@@ -597,6 +687,11 @@
       previewImg.onload = () => {
         imgWrap.hidden = false;
         drawBoxes();
+      };
+      previewImg.onerror = () => {
+        imgWrap.hidden = true;
+        pdfBadge.textContent = file.name || "文件";
+        pdfBadge.hidden = false;
       };
       previewImg.src = objectUrl;
       imgWrap.hidden = false;
@@ -645,7 +740,11 @@
     e.preventDefault();
     dropZone.classList.add("dragover");
   });
-  dropZone.addEventListener("dragleave", () => dropZone.classList.remove("dragover"));
+  dropZone.addEventListener("dragleave", (e) => {
+    if (!dropZone.contains(e.relatedTarget)) {
+      dropZone.classList.remove("dragover");
+    }
+  });
   dropZone.addEventListener("drop", (e) => {
     e.preventDefault();
     dropZone.classList.remove("dragover");
@@ -674,11 +773,20 @@
       const prevText = statusEl.textContent;
       const prevKind = statusEl.dataset.state || "";
       setStatus("已复制", "ok");
-      setTimeout(() => setStatus(prevText, prevKind), 1200);
+      copyTimer = setTimeout(() => {
+        copyTimer = null;
+        setStatus(prevText, prevKind);
+      }, 1200);
     } catch {}
   });
 
   clearBtn.addEventListener("click", () => {
+    activeReqId++;
+    if (activeAbort) {
+      activeAbort.abort();
+      activeAbort = null;
+    }
+    busy = false;
     currentFile = null;
     lastLines = [];
     lastMeta = null;

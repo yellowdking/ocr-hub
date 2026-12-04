@@ -17,6 +17,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     env:
       UV_PYTHON: "3.12"
     steps:
@@ -38,7 +39,7 @@ jobs:
         run: uv python install 3.12
 
       - name: Sync dependencies
-        run: uv sync --extra dev
+        run: uv sync --frozen --extra dev
 
       - name: Lint with ruff
         run: uv run ruff check src tests
@@ -49,6 +50,7 @@ jobs:
   publish:
     needs: test
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     concurrency:
       group: ocr-hub-release-publish
       cancel-in-progress: false
@@ -58,7 +60,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Resolve version and ensure git tag on origin
+      - name: Resolve and verify release version
         id: meta
         env:
           RAW_DOCKER_USER: ${{ secrets.DOCKERHUB_USERNAME || vars.DOCKERHUB_USERNAME }}
@@ -72,12 +74,18 @@ jobs:
           fi
           IMAGE="${DOCKER_USER}/ocr-hub"
 
+          PYPROJECT_VER=$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])')
+
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
             SEMVER="${TAG#v}"
+            if [ "${SEMVER}" != "${PYPROJECT_VER}" ]; then
+              echo "ERROR: Tag ${TAG} (${SEMVER}) != pyproject.toml version (${PYPROJECT_VER})" >&2
+              exit 1
+            fi
             SHOULD_PUBLISH="true"
           else
-            SEMVER=$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])')
+            SEMVER="${PYPROJECT_VER}"
             TAG="v${SEMVER}"
             if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
               if gh release view "${TAG}" >/dev/null 2>&1; then
@@ -95,6 +103,18 @@ jobs:
             fi
           fi
 
+          python3 -c '
+          import pathlib, re, sys
+          sys.path.insert(0, "src")
+          import ocr_hub
+          from ocr_hub import config
+          ver = sys.argv[1]
+          assert ocr_hub.__version__ == ver, f"__version__={ocr_hub.__version__} != {ver}"
+          ua_suffix = config._USER_AGENT.split("/", 1)[-1]
+          assert ua_suffix == ver, f"_USER_AGENT={config._USER_AGENT} != {ver}"
+          print(f"Verified version consistency: {ver}")
+          ' "${SEMVER}"
+
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "semver=${SEMVER}" >> "$GITHUB_OUTPUT"
           echo "should_publish=${SHOULD_PUBLISH}" >> "$GITHUB_OUTPUT"
@@ -109,6 +129,72 @@ jobs:
       - name: Set up Docker Buildx
         if: steps.meta.outputs.should_publish == 'true'
         uses: docker/setup-buildx-action@v3
+
+      - name: Build local Docker image for smoke test
+        if: steps.meta.outputs.should_publish == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: ocr-hub:release-smoke
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Run container PDF + zones smoke test before push
+        if: steps.meta.outputs.should_publish == 'true'
+        run: |
+          set -euo pipefail
+          trap 'docker rm -f ocr-hub-release-smoke >/dev/null 2>&1 || true' EXIT
+          docker run -d --name ocr-hub-release-smoke \
+            -p 127.0.0.1:18620:18620 \
+            ocr-hub:release-smoke
+
+          ready=0
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18620/health >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "$ready" -ne 1 ]; then
+            docker logs ocr-hub-release-smoke
+            exit 1
+          fi
+
+          docker exec ocr-hub-release-smoke python -c "
+          from PIL import Image, ImageDraw, ImageFont
+          from ocr_hub.client import OcrClient
+
+          font = ImageFont.load_default(size=40)
+          p1 = Image.new('RGB', (760, 320), 'white')
+          d1 = ImageDraw.Draw(p1)
+          d1.text((40, 30), 'TOP HEADER 1111', fill='black', font=font)
+          d1.text((40, 180), 'MAIN PAGE1 7788', fill='black', font=font)
+
+          p2 = Image.new('RGB', (760, 320), 'white')
+          d2 = ImageDraw.Draw(p2)
+          d2.text((40, 30), 'TOP HEADER 2222', fill='black', font=font)
+          d2.text((40, 180), 'MAIN PAGE2 9900', fill='black', font=font)
+
+          p1.save('/tmp/rel_smoke.pdf', format='PDF', save_all=True, append_images=[p2], resolution=200.0)
+
+          client = OcrClient('127.0.0.1', 18620)
+          res = client.recognize_file(
+              '/tmp/rel_smoke.pdf',
+              fmt='json',
+              pages='1-2',
+              z_main='0.0_0.45_1.0_0.55',
+              include_markdown=True,
+          )
+          assert res['meta']['pages'] == 2, res['meta']
+          assert '7788' in res['text'], res['text']
+          assert '9900' in res['text'], res['text']
+          assert '1111' not in res['text'], res['text']
+          assert '2222' not in res['text'], res['text']
+          assert res.get('zones', {}).get('main'), res.get('zones')
+          "
 
       - name: Log in to Docker Hub
         if: steps.meta.outputs.should_publish == 'true'

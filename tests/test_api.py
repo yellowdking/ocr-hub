@@ -399,6 +399,7 @@ def test_markdown_forwarding_and_multipage_fallback() -> None:
             preprocess: bool = True,
             min_score: float = 0.5,
             format_markdown: bool = False,
+            zones_config=None,
         ) -> OcrResponse:
             self.format_flags.append(format_markdown)
             if self.custom_response is not None:
@@ -410,6 +411,8 @@ def test_markdown_forwarding_and_multipage_fallback() -> None:
                 sort=sort,
                 preprocess=preprocess,
                 min_score=min_score,
+                format_markdown=format_markdown,
+                zones_config=zones_config,
             )
             if format_markdown:
                 resp.markdown = "| col |\n| --- |\n| val |"
@@ -464,3 +467,207 @@ def test_markdown_forwarding_and_multipage_fallback() -> None:
         r_fallback = client.post("/v1/ocr", content=img, headers={"Accept": "text/markdown"})
         assert r_fallback.status_code == 200
         assert r_fallback.text == "P1-Only\n\n---\n\nP2-Left  P2-Right"
+
+
+def test_multipart_large_base64_and_form_close_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    from starlette.datastructures import FormData
+
+    close_calls = 0
+    orig_close = FormData.close
+
+    async def _tracked_close(self: FormData) -> None:
+        nonlocal close_calls
+        close_calls += 1
+        await orig_close(self)
+
+    monkeypatch.setattr(FormData, "close", _tracked_close)
+
+    settings = Settings(max_upload_mb=2, allow_anonymous=True)
+    stub = StubOcrManager(settings)
+    app = create_app(settings=settings, manager=stub)
+    # >900 KiB raw -> >1.2 MiB Base64 field (exceeds Starlette's 1 MiB default max_part_size)
+    big_raw = make_text_image_bytes(["LargeMultipart"]) + (b"\x00" * (920 * 1024))
+    b64_big = base64.b64encode(big_raw).decode("ascii")
+
+    with TestClient(app) as client:
+        r_b64 = client.post(
+            "/v1/ocr",
+            files={"image": (None, b64_big), "model": (None, "accurate")},
+        )
+        assert r_b64.status_code == 200
+        assert stub.calls[-1]["size"] == len(big_raw)
+        assert stub.calls[-1]["model"] == "accurate"
+
+        big_file = b"\x89PNG\r\n\x1a\n" + (b"A" * (1024 * 1024 + 65536))
+        r_file = client.post(
+            "/v1/ocr",
+            files={"file": ("big.png", big_file, "image/png")},
+        )
+        assert r_file.status_code == 200
+        assert stub.calls[-1]["size"] == len(big_file)
+
+    assert close_calls >= 2
+
+
+def test_malformed_inputs_no_500_non_utf8_json_roi_overflow_and_client_disconnect() -> None:
+    import asyncio
+
+    settings = Settings(allow_anonymous=True)
+    stub = StubOcrManager(settings)
+    app = create_app(settings=settings, manager=stub)
+    img = make_text_image_bytes(["Malformed"])
+    b64_ok = base64.b64encode(img).decode("ascii")
+
+    with TestClient(app) as client:
+        # Non-UTF-8 JSON must return 422 without UnicodeDecodeError 500 or input echo
+        bad_utf8 = b'\xff\xfe{"image_base64": "abc"}'
+        for ep in ("/v1/ocr", "/v1/ocr/batch", "/v1/chat/completions"):
+            r = client.post(ep, content=bad_utf8, headers={"Content-Type": "application/json"})
+            assert r.status_code == 422
+
+        # ROI float overflow & bool rejection -> 400 (not 500)
+        assert client.post("/v1/ocr?roi=[1e400,0,10,10]", content=img).status_code == 400
+        assert client.post("/v1/ocr?roi=[true,0,10,10]", content=img).status_code == 400
+        assert (
+            client.post(
+                "/v1/ocr",
+                json={"image_base64": b64_ok, "roi": "[true,0,10,10]"},
+            ).status_code
+            == 400
+        )
+
+    # Mid-upload ClientDisconnect -> 499 via exception handler
+    async def _send_disconnect() -> int:
+        status_code = 0
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/v1/ocr",
+            "raw_path": b"/v1/ocr",
+            "query_string": b"",
+            "headers": [(b"content-type", b"image/png")],
+            "client": ("127.0.0.1", 50000),
+            "server": ("127.0.0.1", 18620),
+        }
+
+        async def _receive():
+            return {"type": "http.disconnect"}
+
+        async def _send(msg):
+            nonlocal status_code
+            if msg["type"] == "http.response.start":
+                status_code = msg["status"]
+
+        await app(scope, _receive, _send)
+        return status_code
+
+    assert asyncio.run(_send_disconnect()) == 499
+
+
+def test_batch_empty_item_isolation_zones_forwarding_and_internal_error(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    class _CrashItemStub(StubOcrManager):
+        async def recognize_bytes(self, data: bytes, **kwargs: object):  # type: ignore[override]
+            if data == b"SECRET_CRASH_TRIGGER":
+                raise RuntimeError("secret-internal-path-/etc/shadow")
+            return await super().recognize_bytes(data, **kwargs)  # type: ignore[arg-type]
+
+    settings = Settings(allow_anonymous=True)
+    stub = _CrashItemStub(settings)
+    app = create_app(settings=settings, manager=stub)
+    good = make_text_image_bytes(["BatchZones"])
+    good_b64 = base64.b64encode(good).decode("ascii")
+    crash_b64 = base64.b64encode(b"SECRET_CRASH_TRIGGER").decode("ascii")
+
+    with TestClient(app) as client:
+        r = client.post(
+            "/v1/ocr/batch",
+            json={
+                "items": [
+                    {
+                        "filename": "ok.png",
+                        "image_base64": good_b64,
+                        "pages": "1",
+                        "z_main": "0.1_0.1_0.8_0.8",
+                        "include_markdown": True,
+                    },
+                    {"filename": "empty.png", "image_base64": ""},
+                    {"filename": "crash.png", "image_base64": crash_b64},
+                ]
+            },
+        )
+        assert r.status_code == 200
+        items = r.json()["items"]
+        assert items[0]["ok"] is True
+        assert items[1]["ok"] is False
+        assert items[1]["error"]
+        assert items[2]["ok"] is False
+        assert items[2]["error"] == "内部错误"
+        assert "/etc/shadow" not in items[2]["error"]
+        assert stub.calls[-1].get("format_markdown") is True
+        zones_0 = stub.calls[-1].get("zones_config")
+        assert zones_0 is not None
+        assert zones_0.pages == "1"
+        assert zones_0.z_main is not None
+
+        # Multipart batch forwards zones & format_markdown
+        r_mp = client.post(
+            "/v1/ocr/batch",
+            files=[("files", ("z.png", good, "image/png"))],
+            data={"z_main": "0.05_0.1_0.9_0.8", "include_markdown": "true"},
+        )
+        assert r_mp.status_code == 200
+        assert r_mp.json()["items"][0]["ok"] is True
+        assert stub.calls[-1].get("format_markdown") is True
+        zones_mp = stub.calls[-1].get("zones_config")
+        assert zones_mp is not None
+        assert zones_mp.z_main is not None
+
+    assert "secret-internal-path" in capsys.readouterr().err
+
+
+def test_openai_vision_file_data_and_sse_headers() -> None:
+    settings = Settings(api_key="vision-key")
+    stub = StubOcrManager(settings)
+    app = create_app(settings=settings, manager=stub)
+    img = make_text_image_bytes(["VisionPDF"])
+    b64_uri = "DATA:APPLICATION/PDF;BASE64," + base64.b64encode(img).decode("ascii")
+    auth = {"Authorization": "Bearer vision-key"}
+
+    with TestClient(app) as client:
+        r_file = client.post(
+            "/v1/chat/completions",
+            headers=auth,
+            json={
+                "stream": True,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [{"type": "file", "file": {"file_data": b64_uri}}],
+                    }
+                ],
+            },
+        )
+        assert r_file.status_code == 200
+        assert r_file.headers.get("cache-control") == "no-cache"
+        assert r_file.headers.get("x-accel-buffering") == "no"
+        assert "示例文本 Stub 123" in r_file.text
+
+
+def test_lazy_app_and_web_ui_hardening() -> None:
+    import ocr_hub.app as app_mod
+
+    assert app_mod.app is not None
+    settings = Settings(allow_anonymous=True, web_ui=True)
+    app = create_app(settings=settings, manager=StubOcrManager(settings))
+    with TestClient(app) as client:
+        html = client.get("/").text
+        assert 'fetch("/health")' in html
+        assert "X-OCR-Signature" in html
+        assert "AbortController" in html
+        assert "authHeaders" not in html
+        assert "拖入或粘贴图片（支持 PDF）" in html

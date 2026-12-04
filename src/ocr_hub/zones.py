@@ -31,12 +31,13 @@ __all__ = [
 CAPABILITIES_V6: tuple[str, ...] = ("zones_v1", "pages_v1", "dual_markdown")
 
 _MAX_SINGLE_RANGE_SPAN = 5000
-_TERMINAL_END_CHARS = frozenset("。！？；：.!?;:”’\"')）)】』]|")
+_TERMINAL_END_CHARS = frozenset("。！？；：.!?;:”’\"')）)】』]|…")
 _BLOCK_START_PREFIXES = ("#", "-", "*", ">", "|", "•", "·", "```")
 _INDENT_START_PREFIXES = ("　　", "    ", "\t")
 _ORDERED_LIST_START_RE = re.compile(
     r"^(?:\d{1,3}[.)、]|[（(]\d{1,3}[)）]|[一二三四五六七八九十]{1,3}[、.])"
 )
+_NUMBERED_HEADING_RE = re.compile(r"^\d+(?:\.\d+)+\s+\S")
 _EN_HYPHEN_END_RE = re.compile(r"[A-Za-z]-$")
 _EN_ALPHA_START_RE = re.compile(r"^[A-Za-z]")
 _CHAPTER_NUM_PREFIX_RE = re.compile(
@@ -61,7 +62,11 @@ _BARE_EN_PAGE_RE = re.compile(
 _BARE_ZH_PAGE_RE = re.compile(
     r"^第\s*[0-9一二三四五六七八九十百千零〇]{1,6}\s*页(?:\s*[/／共]\s*[0-9一二三四五六七八九十百千零〇]{1,6}\s*页?)?$"
 )
-_BARE_ROMAN_RE = re.compile(r"^[-—–·\s]*[ivxlcdmIVXLCDM]{1,7}[-—–·\s]*$")
+_CANONICAL_ROMAN_UPPER = r"(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})"
+_CANONICAL_ROMAN_LOWER = r"c{0,3}(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})"
+_BARE_ROMAN_RE = re.compile(
+    rf"^[-—–·\s]*(?:(?=[IVXL])(?:{_CANONICAL_ROMAN_UPPER})|(?=[ivxlc])(?:{_CANONICAL_ROMAN_LOWER}))[-—–·\s]*$"
+)
 
 
 def _is_cjk_char(ch: str) -> bool:
@@ -133,7 +138,7 @@ def parse_zone_box(
         if text.startswith("["):
             try:
                 loaded = json.loads(text)
-            except ValueError as exc:
+            except (ValueError, RecursionError) as exc:
                 raise InvalidImageError(f"无效选区参数 {param_name}") from exc
             if not isinstance(loaded, list):
                 raise InvalidImageError(f"无效选区参数 {param_name}")
@@ -198,25 +203,32 @@ def parse_page_spec(
     for tok in tokens:
         if "-" in tok:
             bounds = tok.split("-")
-            if len(bounds) != 2 or not bounds[0].strip().isdigit() or not bounds[1].strip().isdigit():
+            if len(bounds) != 2:
                 raise InvalidImageError(f"无效页码范围 {param_name}: {tok}")
-            start = int(bounds[0].strip())
-            end = int(bounds[1].strip())
+            b0, b1 = bounds[0].strip(), bounds[1].strip()
+            if not (b0.isascii() and b0.isdigit()) or not (b1.isascii() and b1.isdigit()):
+                raise InvalidImageError(f"无效页码范围 {param_name}: {tok}")
+            start = int(b0)
+            end = int(b1)
             if start < 1 or end < start:
                 raise InvalidImageError(f"无效页码范围 {param_name}: {tok}")
             if (end - start + 1) > _MAX_SINGLE_RANGE_SPAN:
                 raise InvalidImageError(f"页码跨度过大 {param_name}: {tok}")
             for p in range(start, end + 1):
                 if p not in seen:
+                    if len(pages) >= _MAX_SINGLE_RANGE_SPAN:
+                        raise InvalidImageError(f"页码总数过大 {param_name}")
                     seen.add(p)
                     pages.append(p)
         else:
-            if not tok.isdigit():
+            if not (tok.isascii() and tok.isdigit()):
                 raise InvalidImageError(f"无效页码 {param_name}: {tok}")
             p = int(tok)
             if p < 1:
                 raise InvalidImageError(f"页码需从 1 开始: {param_name}")
             if p not in seen:
+                if len(pages) >= _MAX_SINGLE_RANGE_SPAN:
+                    raise InvalidImageError(f"页码总数过大 {param_name}")
                 seen.add(p)
                 pages.append(p)
 
@@ -262,21 +274,32 @@ class ZonesRequestConfig:
         )
 
         if self.pages and self.pages.strip():
-            selected = parse_page_spec(self.pages, max_page=total_pages, param_name="pages")[:limit]
-        elif mapped is not None:
+            raw_selected = parse_page_spec(self.pages, max_page=None, param_name="pages")
+            if mapped is None:
+                paired = [(doc_p, doc_p) for doc_p in raw_selected if doc_p <= total_pages]
+                if raw_selected and not paired:
+                    raise InvalidImageError(f"所选页码超出文档总页数 ({total_pages})")
+            elif len(mapped) >= len(raw_selected):
+                paired_unclamped = list(zip(raw_selected, mapped))
+                paired = [(doc_p, orig_p) for doc_p, orig_p in paired_unclamped if doc_p <= total_pages]
+                if raw_selected and not paired:
+                    raise InvalidImageError(f"所选页码超出文档总页数 ({total_pages})")
+            else:
+                clamped_docs = [doc_p for doc_p in raw_selected if doc_p <= total_pages][:limit]
+                if raw_selected and not clamped_docs:
+                    raise InvalidImageError(f"所选页码超出文档总页数 ({total_pages})")
+                if len(mapped) < len(clamped_docs):
+                    raise InvalidImageError("page_map 页数少于待识别页数")
+                paired = list(zip(clamped_docs, mapped[: len(clamped_docs)]))
+            return [(doc_p - 1, orig_p) for doc_p, orig_p in paired[:limit]]
+
+        if mapped is not None:
             count = min(total_pages, len(mapped), limit)
             selected = list(range(1, count + 1))
-        else:
-            selected = list(range(1, min(total_pages, limit) + 1))
+            return [(doc_p - 1, orig_p) for doc_p, orig_p in zip(selected, mapped[:count])]
 
-        if mapped is None:
-            orig_pages = list(selected)
-        else:
-            if len(mapped) < len(selected):
-                raise InvalidImageError("page_map 页数少于待识别页数")
-            orig_pages = mapped[: len(selected)]
-
-        return [(doc_p - 1, orig_p) for doc_p, orig_p in zip(selected, orig_pages)]
+        selected = list(range(1, min(total_pages, limit) + 1))
+        return [(doc_p - 1, doc_p) for doc_p in selected]
 
     def resolve_image_orig_page(self) -> int:
         """Resolve 1-based original book page number for a single uploaded image."""
@@ -300,7 +323,9 @@ def transform_pdf_rect_to_upright_px(
 ) -> tuple[float, float, float, float, int, int]:
     """Transform unrotated PDF UserSpace `(l, b, r, t)` into upright rendered pixel `(x1, y1, x2, y2, pw, ph)`."""
     l, b, r, t = (float(v) for v in rect_lbrt)
-    bx0, by0, bx1, by1 = (float(v) for v in bbox_lbrt)
+    raw_bx0, raw_by0, raw_bx1, raw_by1 = (float(v) for v in bbox_lbrt)
+    bx0, bx1 = min(raw_bx0, raw_bx1), max(raw_bx0, raw_bx1)
+    by0, by1 = min(raw_by0, raw_by1), max(raw_by0, raw_by1)
     uw = max(1e-6, bx1 - bx0)
     uh = max(1e-6, by1 - by0)
     rot = int(rotation_deg or 0) % 360
@@ -483,7 +508,14 @@ def _can_stitch_boundary(
         return False
 
     last_ln = prev_raw_lines[-1]
-    if last_ln.lstrip().startswith(("#", "|", "```")):
+    last_stripped = last_ln.lstrip()
+    if last_stripped.startswith(("#", "|", "```")):
+        return False
+    if (
+        _ZH_EXPLICIT_CHAPTER_RE.match(last_stripped)
+        or _ORDERED_LIST_START_RE.match(last_stripped)
+        or _NUMBERED_HEADING_RE.match(last_stripped)
+    ):
         return False
     if last_ln[-1] in _TERMINAL_END_CHARS:
         return False

@@ -5,9 +5,11 @@ from __future__ import annotations
 import contextlib
 import shutil
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
+from typing import Any
 
 import pypdfium2 as pdfium
 import pytest
@@ -17,6 +19,7 @@ from ocr_hub import __version__
 from ocr_hub.config import ModelTier, Settings
 from ocr_hub.manager import InvalidImageError, OcrManager
 from ocr_hub.schemas import HealthResponse, LineResult, ModelInfo, OcrMeta, OcrResponse
+from ocr_hub.zones import ZonesRequestConfig
 
 _CJK_FONT_CANDIDATES = (
     # Windows
@@ -58,6 +61,7 @@ def find_cjk_font_path() -> str | None:
     return None
 
 
+@lru_cache(maxsize=16)
 def load_test_font(size: int = 42) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     font_path = find_cjk_font_path()
     if font_path:
@@ -171,19 +175,18 @@ def make_mixed_pdf_bytes(
     raster_pages: Sequence[Sequence[str]],
 ) -> bytes:
     """Create a multi-page PDF with page 1 as vector text and subsequent pages as raster scans."""
-    merged = pdfium.PdfDocument.new()
-    vec_doc = pdfium.PdfDocument(make_vector_pdf_bytes(vector_lines))
-    ras_doc = pdfium.PdfDocument(make_pdf_bytes(raster_pages))
-    try:
+    with contextlib.ExitStack() as stack:
+        merged = pdfium.PdfDocument.new()
+        stack.callback(merged.close)
+        vec_doc = pdfium.PdfDocument(make_vector_pdf_bytes(vector_lines))
+        stack.callback(vec_doc.close)
+        ras_doc = pdfium.PdfDocument(make_pdf_bytes(raster_pages))
+        stack.callback(ras_doc.close)
         merged.import_pages(vec_doc)
         merged.import_pages(ras_doc)
         out = BytesIO()
         merged.save(out)
         return out.getvalue()
-    finally:
-        vec_doc.close()
-        ras_doc.close()
-        merged.close()
 
 
 class StubOcrManager(OcrManager):
@@ -193,7 +196,9 @@ class StubOcrManager(OcrManager):
         super().__init__(settings=settings or Settings())
         self.started = False
         self.stopped = False
-        self.calls: list[dict] = []
+        self.calls: list[dict[str, Any]] = []
+        self.markdown_flags: list[bool] = []
+        self.zone_calls: list[ZonesRequestConfig | None] = []
 
     async def start(self) -> None:
         self.started = True
@@ -211,21 +216,26 @@ class StubOcrManager(OcrManager):
         preprocess: bool = True,
         min_score: float = 0.5,
         format_markdown: bool = False,
+        zones_config: ZonesRequestConfig | None = None,
     ) -> OcrResponse:
-        _ = format_markdown
         if not data or data.startswith(b"CORRUPT"):
             raise InvalidImageError("损坏图像")
         tier = model or self.settings.default_model
-        self.calls.append(
-            {
-                "size": len(data),
-                "model": tier,
-                "roi": list(roi) if roi is not None else None,
-                "sort": sort,
-                "preprocess": preprocess,
-                "min_score": min_score,
-            }
-        )
+        self.markdown_flags.append(format_markdown)
+        self.zone_calls.append(zones_config)
+        entry: dict[str, Any] = {
+            "size": len(data),
+            "model": tier,
+            "roi": list(roi) if roi is not None else None,
+            "sort": sort,
+            "preprocess": preprocess,
+            "min_score": min_score,
+        }
+        if format_markdown:
+            entry["format_markdown"] = format_markdown
+        if zones_config is not None:
+            entry["zones_config"] = zones_config
+        self.calls.append(entry)
         return OcrResponse(
             text="示例文本 Stub 123",
             lines=[
@@ -264,5 +274,7 @@ class StubOcrManager(OcrManager):
 
 
 @pytest.fixture(scope="session")
-def shared_real_manager() -> OcrManager:
-    return OcrManager(Settings(idle_unload_seconds=600))
+def shared_real_manager() -> Iterator[OcrManager]:
+    mgr = OcrManager(Settings(idle_unload_seconds=600))
+    yield mgr
+    mgr.unload_idle(force=True)

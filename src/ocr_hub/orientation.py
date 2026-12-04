@@ -34,16 +34,23 @@ _STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 1, 3)
 
 
 def _softmax(logits: np.ndarray) -> np.ndarray:
-    shifted = logits - np.max(logits, axis=1, keepdims=True)
+    finite_logits = np.where(np.isfinite(logits), logits, -1e9)
+    shifted = finite_logits - np.max(finite_logits, axis=1, keepdims=True)
     exp = np.exp(shifted)
-    return exp / np.sum(exp, axis=1, keepdims=True)
+    denom = np.sum(exp, axis=1, keepdims=True)
+    denom = np.where(denom > 0.0, denom, 1.0)
+    return exp / denom
 
 
 def _to_probabilities(raw: np.ndarray) -> np.ndarray:
     """Return per-crop probabilities whether the ONNX head emits probabilities or logits."""
     if raw.ndim != 2 or raw.shape[0] == 0:
         raise ValueError(f"Unexpected orientation output shape: {raw.shape}")
-    if bool(np.all(raw >= 0.0)) and bool(np.allclose(raw.sum(axis=1), 1.0, atol=1e-2)):
+    if (
+        bool(np.all(np.isfinite(raw)))
+        and bool(np.all(raw >= 0.0))
+        and bool(np.allclose(raw.sum(axis=1), 1.0, atol=1e-2))
+    ):
         return raw.astype(np.float32, copy=False)
     return _softmax(raw.astype(np.float32, copy=False))
 
@@ -86,10 +93,10 @@ def map_upright_box_to_original(
 
     xs = [pt[0] for pt in mapped]
     ys = [pt[1] for pt in mapped]
-    x_min = max(0, min(orig_w, math.floor(min(xs))))
-    y_min = max(0, min(orig_h, math.floor(min(ys))))
-    x_max = max(x_min, min(orig_w, math.ceil(max(xs))))
-    y_max = max(y_min, min(orig_h, math.ceil(max(ys))))
+    x_min = max(0, min(max(0, orig_w - 1), math.floor(min(xs))))
+    y_min = max(0, min(max(0, orig_h - 1), math.floor(min(ys))))
+    x_max = max(x_min + 1, min(max(1, orig_w), math.ceil(max(xs))))
+    y_max = max(y_min + 1, min(max(1, orig_h), math.ceil(max(ys))))
     rect = [x_min, y_min, x_max - x_min, y_max - y_min]
     return mapped, rect
 
@@ -111,6 +118,7 @@ class OrientationDetector:
         self.conf_threshold = float(conf_threshold)
         self._lock = threading.Lock()
         self._session: ort.InferenceSession | None = None
+        self._model_path: Path | None = None
         self._input_name = "x"
         self._output_names: list[str] = []
         self._labels: tuple[str, ...] = _DEFAULT_LABELS
@@ -120,27 +128,33 @@ class OrientationDetector:
         """Return whether the ONNX session is currently resident in memory."""
         return self._session is not None
 
+    def _ensure_loaded_locked(self) -> Path:
+        if self._session is not None and self._model_path is not None:
+            return self._model_path
+        model_path = ensure_wheel_model(
+            ORIENTATION_MODEL_FILENAME,
+            ORIENTATION_WHEEL_MEMBER,
+            ORIENTATION_PYPI_JSON_URLS,
+            version="0.0.11",
+            expected_sha256=ORIENTATION_SHA256,
+            model_dir=self.model_dir,
+            builtin_model_dir=self.builtin_model_dir,
+        )
+        if self._session is None:
+            sess = make_ort_session(model_path, intra_threads=self.intra_threads)
+            self._input_name = sess.get_inputs()[0].name
+            self._output_names = [out.name for out in sess.get_outputs()]
+            meta = sess.get_modelmeta().custom_metadata_map
+            if "character" in meta and meta["character"].strip():
+                self._labels = tuple(line.strip() for line in meta["character"].splitlines() if line.strip())
+            self._session = sess
+        self._model_path = model_path
+        return model_path
+
     def ensure_loaded(self) -> Path:
         """Ensure rapid_orientation.onnx is cached/verified and loaded into ONNX Runtime."""
         with self._lock:
-            model_path = ensure_wheel_model(
-                ORIENTATION_MODEL_FILENAME,
-                ORIENTATION_WHEEL_MEMBER,
-                ORIENTATION_PYPI_JSON_URLS,
-                version="0.0.11",
-                expected_sha256=ORIENTATION_SHA256,
-                model_dir=self.model_dir,
-                builtin_model_dir=self.builtin_model_dir,
-            )
-            if self._session is None:
-                sess = make_ort_session(model_path, intra_threads=self.intra_threads)
-                self._input_name = sess.get_inputs()[0].name
-                self._output_names = [out.name for out in sess.get_outputs()]
-                meta = sess.get_modelmeta().custom_metadata_map
-                if "character" in meta and meta["character"].strip():
-                    self._labels = tuple(line.strip() for line in meta["character"].splitlines() if line.strip())
-                self._session = sess
-            return model_path
+            return self._ensure_loaded_locked()
 
     def unload(self) -> bool:
         """Release the ONNX session from memory."""
@@ -148,30 +162,31 @@ class OrientationDetector:
             if self._session is None:
                 return False
             self._session = None
+            self._model_path = None
             return True
 
     @staticmethod
     def _preprocess_three_crops(bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Resize short side to 256 (LANCZOS4) and extract 3 deterministic 224x224 crops + stds."""
+        """Extract 3 SxS squares along the long axis, resize each to 256x256, and center-crop 224x224."""
         h, w = bgr.shape[:2]
-        pct = 256.0 / float(min(w, h))
-        rw = max(224, round(w * pct))
-        rh = max(224, round(h * pct))
-        resized = cv2.resize(bgr, (rw, rh), interpolation=cv2.INTER_LANCZOS4)
-
-        if rw >= rh:
-            y0 = max(0, (rh - 224) // 2)
-            xs = [0, max(0, (rw - 224) // 2), max(0, rw - 224)]
-            crops = [resized[y0 : y0 + 224, x0 : x0 + 224] for x0 in xs]
+        s = min(w, h)
+        if w >= h:
+            xs = [0, max(0, (w - s) // 2), max(0, w - s)]
+            squares = [bgr[0:s, x0 : x0 + s] for x0 in xs]
         else:
-            x0 = max(0, (rw - 224) // 2)
-            ys = [0, max(0, (rh - 224) // 2), max(0, rh - 224)]
-            crops = [resized[y0 : y0 + 224, x0 : x0 + 224] for y0 in ys]
+            ys = [0, max(0, (h - s) // 2), max(0, h - s)]
+            squares = [bgr[y0 : y0 + s, 0:s] for y0 in ys]
+
+        crops: list[np.ndarray] = []
+        for sq in squares:
+            sq_256 = cv2.resize(sq, (256, 256), interpolation=cv2.INTER_LANCZOS4)
+            crops.append(sq_256[16:240, 16:240])
 
         stds = np.array([float(np.std(crop)) for crop in crops], dtype=np.float32)
         batch = []
         for crop in crops:
-            norm = (crop.astype(np.float32) * (1.0 / 255.0) - _MEAN) / _STD
+            rgb_crop = crop[:, :, ::-1]
+            norm = (rgb_crop.astype(np.float32) * (1.0 / 255.0) - _MEAN) / _STD
             batch.append(norm.transpose((2, 0, 1)))
         return np.stack(batch, axis=0).astype(np.float32, copy=False), stds
 
@@ -181,16 +196,18 @@ class OrientationDetector:
         Returns `(upright_bgr, angle_applied)` where `angle_applied` is the CW rotation
         in degrees applied to `bgr` (`0`, `90`, `180`, or `270`).
         """
-        if bgr.ndim < 2:
+        if bgr.ndim != 3 or bgr.shape[2] != 3:
             return bgr, 0
         h, w = bgr.shape[:2]
-        if min(h, w) < 96 or (float(w) / float(max(1, h))) > 5.0:
+        if min(h, w) < 96 or (float(max(w, h)) / float(min(w, h))) > 5.0:
             return bgr, 0
 
         self.ensure_loaded()
         batch, crop_stds = self._preprocess_three_crops(bgr)
 
         with self._lock:
+            if self._session is None:
+                self._ensure_loaded_locked()
             sess = self._session
             if sess is None:
                 return bgr, 0
@@ -205,7 +222,11 @@ class OrientationDetector:
         best_prob = float(mean_probs[best_idx])
         best_label = labels[best_idx] if best_idx < len(labels) else "0"
 
-        if best_prob < self.conf_threshold or best_label not in ("90", "180", "270"):
+        if (
+            not math.isfinite(best_prob)
+            or best_prob < self.conf_threshold
+            or best_label not in ("90", "180", "270")
+        ):
             return bgr, 0
 
         if best_label == "90":

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html as _html
 import math
 import re
 import threading
@@ -14,7 +15,12 @@ import numpy as np
 import onnxruntime as ort
 
 from ocr_hub.config import ensure_model_from_url, make_ort_session
-from ocr_hub.preprocess import group_visual_lines, join_row_segments, sort_lines_reading_order
+from ocr_hub.preprocess import (
+    group_visual_lines,
+    join_row_segments,
+    maybe_invert_dark_mode,
+    sort_lines_reading_order,
+)
 from ocr_hub.schemas import LineResult
 
 __all__ = [
@@ -159,27 +165,137 @@ def _decode_pp_layout(
     return results
 
 
-def _l1_box_distance(box_a: Sequence[float], box_b: Sequence[float]) -> float:
-    x1, y1, x2, y2 = box_a
-    x3, y3, x4, y4 = box_b
-    dis = abs(x3 - x1) + abs(y3 - y1) + abs(x4 - x2) + abs(y4 - y2)
-    dis_tl = abs(x3 - x1) + abs(y3 - y1)
-    dis_br = abs(x4 - x2) + abs(y4 - y2)
-    return float(dis + min(dis_tl, dis_br))
+def _match_cells_with_indices(
+    structure_tokens: list[str],
+    cell_bboxes: np.ndarray,
+    ocr_boxes_xyxy: list[list[float]],
+    ocr_lines: Sequence[LineResult],
+) -> tuple[str, set[int]]:
+    """Match OCR boxes in table-local coords to slanet-plus td cells and assemble HTML table."""
+    if cell_bboxes.size == 0 or not ocr_boxes_xyxy:
+        return "", set()
 
+    if cell_bboxes.ndim == 2 and cell_bboxes.shape[1] >= 8:
+        xs = cell_bboxes[:, 0:8:2]
+        ys = cell_bboxes[:, 1:8:2]
+        pred_rects = np.stack(
+            [xs.min(axis=1), ys.min(axis=1), xs.max(axis=1), ys.max(axis=1)],
+            axis=1,
+        ).astype(np.float64)
+    else:
+        pred_rects = cell_bboxes[:, :4].astype(np.float64)
 
-def _rect_iou(box_a: Sequence[float], box_b: Sequence[float]) -> float:
-    x1 = max(box_a[0], box_b[0])
-    y1 = max(box_a[1], box_b[1])
-    x2 = min(box_a[2], box_b[2])
-    y2 = min(box_a[3], box_b[3])
-    if x2 <= x1 or y2 <= y1:
-        return 0.0
-    inter = (x2 - x1) * (y2 - y1)
-    area_a = max(0.0, (box_a[2] - box_a[0]) * (box_a[3] - box_a[1]))
-    area_b = max(0.0, (box_b[2] - box_b[0]) * (box_b[3] - box_b[1]))
-    union = area_a + area_b - inter
-    return float(inter / union) if union > 0 else 0.0
+    valid_cells = (pred_rects[:, 2] > pred_rects[:, 0]) & (pred_rects[:, 3] > pred_rects[:, 1])
+    if not np.any(valid_cells):
+        return "", set()
+
+    valid_rects = pred_rects[valid_cells]
+    x_min_table = float(np.min(valid_rects[:, 0]))
+    y_min_table = float(np.min(valid_rects[:, 1]))
+    x_max_table = float(np.max(valid_rects[:, 2]))
+    y_max_table = float(np.max(valid_rects[:, 3]))
+
+    gt_arr = np.asarray(ocr_boxes_xyxy, dtype=np.float64)
+    lt = np.maximum(gt_arr[:, None, :2], pred_rects[None, :, :2])
+    rb = np.minimum(gt_arr[:, None, 2:], pred_rects[None, :, 2:])
+    wh = np.clip(rb - lt, 0.0, None)
+    inter = wh[:, :, 0] * wh[:, :, 1]
+    area_gt = np.clip(gt_arr[:, 2] - gt_arr[:, 0], 0.0, None) * np.clip(
+        gt_arr[:, 3] - gt_arr[:, 1], 0.0, None
+    )
+    area_pred = np.clip(pred_rects[:, 2] - pred_rects[:, 0], 0.0, None) * np.clip(
+        pred_rects[:, 3] - pred_rects[:, 1], 0.0, None
+    )
+    union = area_gt[:, None] + area_pred[None, :] - inter
+    iou_mat = np.where((union > 0.0) & valid_cells[None, :], inter / np.maximum(union, 1e-12), 0.0)
+
+    diff = np.abs(pred_rects[None, :, :] - gt_arr[:, None, :])
+    dis_tl = diff[:, :, 0] + diff[:, :, 1]
+    dis_br = diff[:, :, 2] + diff[:, :, 3]
+    l1_mat = dis_tl + dis_br + np.minimum(dis_tl, dis_br)
+
+    valid_cell_idxs = np.flatnonzero(valid_cells)
+    matched: dict[int, list[int]] = {}
+    matched_ocr_indices: set[int] = set()
+
+    for ocr_idx in range(len(ocr_boxes_xyxy)):
+        gx1, gy1, gx2, gy2 = gt_arr[ocr_idx]
+        if (
+            gy2 < y_min_table - 4.0
+            or gy1 > y_max_table + 4.0
+            or gx2 < x_min_table - 4.0
+            or gx1 > x_max_table + 4.0
+        ):
+            continue
+
+        ious = iou_mat[ocr_idx]
+        cand = np.flatnonzero(ious > 1e-8)
+        best_cell = -1
+        if cand.size > 0:
+            order = np.lexsort((l1_mat[ocr_idx, cand], -ious[cand]))
+            best_cell = int(cand[order[0]])
+        else:
+            cx = 0.5 * (gx1 + gx2)
+            cy = 0.5 * (gy1 + gy2)
+            if x_min_table <= cx <= x_max_table and y_min_table <= cy <= y_max_table:
+                best_cell = int(valid_cell_idxs[np.argmin(l1_mat[ocr_idx, valid_cell_idxs])])
+
+        if best_cell >= 0:
+            matched.setdefault(best_cell, []).append(ocr_idx)
+            matched_ocr_indices.add(ocr_idx)
+
+    def _cell_html_text(cell_idx: int) -> str:
+        if cell_idx not in matched:
+            return ""
+        cell_lines = [ocr_lines[i] for i in matched[cell_idx]]
+        if len(cell_lines) == 1:
+            raw_txt = cell_lines[0].text
+        else:
+            _, raw_txt = sort_lines_reading_order(cell_lines)
+        return _html.escape(raw_txt, quote=False)
+
+    parts: list[str] = ["<table>"]
+    next_bbox_idx = 0
+    in_open_td = False
+    open_td_idx = -1
+
+    for tag in structure_tokens:
+        if tag in ("<thead>", "</thead>", "<tbody>", "</tbody>"):
+            continue
+        if tag == "<td></td>":
+            if in_open_td:
+                parts.append(f"{_cell_html_text(open_td_idx)}</td>")
+                in_open_td = False
+                open_td_idx = -1
+            cell_idx = next_bbox_idx
+            next_bbox_idx += 1
+            parts.append(f"<td>{_cell_html_text(cell_idx)}</td>")
+        elif tag in ("<td", "<td>"):
+            if in_open_td:
+                parts.append(f"{_cell_html_text(open_td_idx)}</td>")
+            open_td_idx = next_bbox_idx
+            next_bbox_idx += 1
+            in_open_td = True
+            parts.append(tag)
+        elif "</td>" in tag:
+            if in_open_td:
+                parts.append(f"{_cell_html_text(open_td_idx)}{tag}")
+                in_open_td = False
+                open_td_idx = -1
+        elif tag in ("</tr>", "</table>"):
+            if in_open_td:
+                parts.append(f"{_cell_html_text(open_td_idx)}</td>")
+                in_open_td = False
+                open_td_idx = -1
+            parts.append(tag)
+        else:
+            parts.append(tag)
+
+    if in_open_td:
+        parts.append(f"{_cell_html_text(open_td_idx)}</td>")
+
+    parts.append("</table>")
+    return "".join(parts), matched_ocr_indices
 
 
 def _match_cells_and_build_html(
@@ -189,63 +305,8 @@ def _match_cells_and_build_html(
     ocr_lines: Sequence[LineResult],
 ) -> str:
     """Match OCR boxes in table-local coords to slanet-plus td cells and assemble HTML table."""
-    if cell_bboxes.size == 0 or not ocr_boxes_xyxy:
-        return ""
-
-    # Convert 8-point cell polygons to [x1, y1, x2, y2]
-    pred_rects: list[list[float]] = []
-    for cell in cell_bboxes:
-        if len(cell) >= 8:
-            xs = cell[0::2]
-            ys = cell[1::2]
-            pred_rects.append([float(np.min(xs)), float(np.min(ys)), float(np.max(xs)), float(np.max(ys))])
-        else:
-            pred_rects.append([float(cell[0]), float(cell[1]), float(cell[2]), float(cell[3])])
-
-    y_min_table = min(r[1] for r in pred_rects)
-    matched: dict[int, list[int]] = {}
-    for ocr_idx, gt_box in enumerate(ocr_boxes_xyxy):
-        if gt_box[3] < y_min_table - 4.0:
-            continue
-        best_cell = -1
-        best_key = (1.0, float("inf"))
-        for cell_idx, pred_box in enumerate(pred_rects):
-            iou = _rect_iou(gt_box, pred_box)
-            if iou <= 1e-8:
-                continue
-            key = (1.0 - iou, _l1_box_distance(gt_box, pred_box))
-            if key < best_key:
-                best_key = key
-                best_cell = cell_idx
-        if best_cell >= 0:
-            matched.setdefault(best_cell, []).append(ocr_idx)
-
-    parts: list[str] = ["<table>"]
-    td_index = 0
-    for tag in structure_tokens:
-        if tag in ("<thead>", "</thead>", "<tbody>", "</tbody>"):
-            continue
-        if "</td>" not in tag:
-            parts.append(tag)
-            continue
-
-        cell_text = ""
-        if td_index in matched:
-            cell_lines = [ocr_lines[i] for i in matched[td_index]]
-            if len(cell_lines) == 1:
-                cell_text = cell_lines[0].text
-            else:
-                _, cell_text = sort_lines_reading_order(cell_lines)
-
-        if tag == "<td></td>":
-            parts.append(f"<td>{cell_text}</td>")
-        else:
-            # e.g. ">" or "</td>" after attributes like `<td`, ` colspan="2"`, `>`
-            parts.append(f"{cell_text}{tag}")
-        td_index += 1
-
-    parts.append("</table>")
-    return "".join(parts)
+    html_str, _ = _match_cells_with_indices(structure_tokens, cell_bboxes, ocr_boxes_xyxy, ocr_lines)
+    return html_str
 
 
 class _HtmlTableGridParser(HTMLParser):
@@ -268,12 +329,32 @@ class _HtmlTableGridParser(HTMLParser):
         while len(self.grid[r]) <= c:
             self.grid[r].append("")
 
+    def _flush_td(self) -> None:
+        if not self._in_td:
+            return
+        self._row_idx = max(self._row_idx, 0)
+        while (self._row_idx, self._col_idx) in self._occupied:
+            self._col_idx += 1
+        raw = "".join(self._td_buf)
+        clean = re.sub(r"\s+", " ", raw).strip().replace("|", r"\|")
+        r0, c0 = self._row_idx, self._col_idx
+        for dr in range(self._td_rowspan):
+            for dc in range(self._td_colspan):
+                self._ensure_cell(r0 + dr, c0 + dc)
+                self._occupied.add((r0 + dr, c0 + dc))
+        self.grid[r0][c0] = clean
+        self._col_idx += self._td_colspan
+        self._in_td = False
+        self._td_buf = []
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
         if t == "tr":
+            self._flush_td()
             self._row_idx += 1
             self._col_idx = 0
         elif t in ("td", "th"):
+            self._flush_td()
             if self._row_idx < 0:
                 self._row_idx = 0
                 self._col_idx = 0
@@ -281,11 +362,11 @@ class _HtmlTableGridParser(HTMLParser):
                 self._col_idx += 1
             attr_map = {k.lower(): (v or "") for k, v in attrs}
             try:
-                self._td_colspan = max(1, int(attr_map.get("colspan", "1")))
+                self._td_colspan = min(64, max(1, int(attr_map.get("colspan", "1"))))
             except ValueError:
                 self._td_colspan = 1
             try:
-                self._td_rowspan = max(1, int(attr_map.get("rowspan", "1")))
+                self._td_rowspan = min(128, max(1, int(attr_map.get("rowspan", "1"))))
             except ValueError:
                 self._td_rowspan = 1
             self._in_td = True
@@ -299,30 +380,29 @@ class _HtmlTableGridParser(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
-        if t in ("td", "th") and self._in_td:
-            raw = "".join(self._td_buf)
-            clean = re.sub(r"\s+", " ", raw).strip().replace("|", r"\|")
-            r0, c0 = self._row_idx, self._col_idx
-            for dr in range(self._td_rowspan):
-                for dc in range(self._td_colspan):
-                    self._ensure_cell(r0 + dr, c0 + dc)
-                    self._occupied.add((r0 + dr, c0 + dc))
-            self.grid[r0][c0] = clean
-            self._col_idx += self._td_colspan
-            self._in_td = False
-            self._td_buf = []
+        if t in ("td", "th", "tr", "table"):
+            self._flush_td()
+
+    def close(self) -> None:
+        super().close()
+        self._flush_td()
 
 
 def html_table_to_markdown(html: str) -> tuple[str, int]:
     """Convert an HTML <table> string to a GFM Markdown pipe table and total cell count."""
-    if not html or "<td" not in html.lower():
+    if not html:
+        return "", 0
+    low = html.lower()
+    if "<td" not in low and "<th" not in low:
         return "", 0
 
     parser = _HtmlTableGridParser()
     parser.feed(html)
     parser.close()
 
-    rows = [r for r in parser.grid if r]
+    max_rows = parser._row_idx + 1
+    trimmed_grid = parser.grid[:max_rows] if max_rows > 0 else parser.grid
+    rows = [r for r in trimmed_grid if r]
     if not rows:
         return "", 0
 
@@ -401,10 +481,12 @@ class LayoutTableFormatter:
         self.intra_threads = intra_threads
         self._lock = threading.Lock()
         self._layout_sess: ort.InferenceSession | None = None
+        self._layout_path: Path | None = None
         self._layout_in = "image"
         self._layout_outs: list[str] = []
         self._layout_labels: tuple[str, ...] = _DEFAULT_LAYOUT_LABELS
         self._table_sess: ort.InferenceSession | None = None
+        self._table_path: Path | None = None
         self._table_in = "x"
         self._table_outs: list[str] = []
         self._table_chars: list[str] = []
@@ -414,66 +496,84 @@ class LayoutTableFormatter:
         """Return whether layout or table ONNX sessions are loaded."""
         return self._layout_sess is not None or self._table_sess is not None
 
+    def _ensure_loaded_locked(self) -> tuple[Path, Path]:
+        if (
+            self._layout_sess is not None
+            and self._table_sess is not None
+            and self._layout_path is not None
+            and self._table_path is not None
+        ):
+            return self._layout_path, self._table_path
+
+        layout_path = self._layout_path or ensure_model_from_url(
+            LAYOUT_MODEL_FILENAME,
+            LAYOUT_MODEL_URL,
+            LAYOUT_MODEL_SHA256,
+            model_dir=self.model_dir,
+            builtin_model_dir=self.builtin_model_dir,
+        )
+        table_path = self._table_path or ensure_model_from_url(
+            TABLE_MODEL_FILENAME,
+            TABLE_MODEL_URL,
+            TABLE_MODEL_SHA256,
+            model_dir=self.model_dir,
+            builtin_model_dir=self.builtin_model_dir,
+        )
+
+        if self._layout_sess is None:
+            lsess = make_ort_session(layout_path, intra_threads=self.intra_threads)
+            self._layout_in = lsess.get_inputs()[0].name
+            self._layout_outs = [o.name for o in lsess.get_outputs()]
+            meta = lsess.get_modelmeta().custom_metadata_map
+            if "character" in meta and meta["character"].strip():
+                self._layout_labels = tuple(
+                    line.strip() for line in meta["character"].splitlines() if line.strip()
+                )
+            self._layout_sess = lsess
+
+        if self._table_sess is None:
+            tsess = make_ort_session(table_path, intra_threads=self.intra_threads)
+            self._table_in = tsess.get_inputs()[0].name
+            self._table_outs = [o.name for o in tsess.get_outputs()]
+            tmeta = tsess.get_modelmeta().custom_metadata_map
+            chars = [line for line in tmeta.get("character", "").splitlines() if line != ""]
+            if "<td></td>" not in chars:
+                chars.append("<td></td>")
+            if "<td>" in chars:
+                chars.remove("<td>")
+            self._table_chars = ["sos", *chars, "eos"]
+            self._table_sess = tsess
+
+        self._layout_path = layout_path
+        self._table_path = table_path
+        return layout_path, table_path
+
     def ensure_loaded(self) -> tuple[Path, Path]:
         """Ensure layout_cdla.onnx and slanet-plus.onnx are downloaded, verified, and loaded."""
         with self._lock:
-            layout_path = ensure_model_from_url(
-                LAYOUT_MODEL_FILENAME,
-                LAYOUT_MODEL_URL,
-                LAYOUT_MODEL_SHA256,
-                model_dir=self.model_dir,
-                builtin_model_dir=self.builtin_model_dir,
-            )
-            table_path = ensure_model_from_url(
-                TABLE_MODEL_FILENAME,
-                TABLE_MODEL_URL,
-                TABLE_MODEL_SHA256,
-                model_dir=self.model_dir,
-                builtin_model_dir=self.builtin_model_dir,
-            )
-
-            if self._layout_sess is None:
-                lsess = make_ort_session(layout_path, intra_threads=self.intra_threads)
-                self._layout_in = lsess.get_inputs()[0].name
-                self._layout_outs = [o.name for o in lsess.get_outputs()]
-                meta = lsess.get_modelmeta().custom_metadata_map
-                if "character" in meta and meta["character"].strip():
-                    self._layout_labels = tuple(
-                        line.strip() for line in meta["character"].splitlines() if line.strip()
-                    )
-                self._layout_sess = lsess
-
-            if self._table_sess is None:
-                tsess = make_ort_session(table_path, intra_threads=self.intra_threads)
-                self._table_in = tsess.get_inputs()[0].name
-                self._table_outs = [o.name for o in tsess.get_outputs()]
-                tmeta = tsess.get_modelmeta().custom_metadata_map
-                chars = [line for line in tmeta.get("character", "").splitlines() if line != ""]
-                if "<td></td>" not in chars:
-                    chars.append("<td></td>")
-                if "<td>" in chars:
-                    chars.remove("<td>")
-                self._table_chars = ["sos", *chars, "eos"]
-                self._table_sess = tsess
-
-            return layout_path, table_path
+            return self._ensure_loaded_locked()
 
     def unload(self) -> bool:
         """Release layout and table ONNX sessions from memory."""
         with self._lock:
             had_any = self._layout_sess is not None or self._table_sess is not None
             self._layout_sess = None
+            self._layout_path = None
             self._table_sess = None
+            self._table_path = None
             return had_any
 
     def _detect_layout(self, bgr_img: np.ndarray) -> list[tuple[list[float], float, str]]:
         ori_h, ori_w = bgr_img.shape[:2]
         in_h, in_w = _LAYOUT_IMG_SIZE
         resized = cv2.resize(bgr_img, (in_w, in_h))
-        norm = (resized.astype(np.float32) * (1.0 / 255.0) - _MEAN) / _STD
+        rgb_resized = resized[:, :, ::-1]
+        norm = (rgb_resized.astype(np.float32) * (1.0 / 255.0) - _MEAN) / _STD
         inp = norm.transpose((2, 0, 1))[None, ...].astype(np.float32, copy=False)
 
         with self._lock:
+            if self._layout_sess is None:
+                self._ensure_loaded_locked()
             sess = self._layout_sess
             if sess is None:
                 return []
@@ -482,15 +582,15 @@ class LayoutTableFormatter:
 
         return _decode_pp_layout(ori_h, ori_w, preds, labels, conf_thres=0.45, iou_thres=0.5)
 
-    def _infer_table_markdown(
+    def _infer_table_markdown_with_matches(
         self,
         table_crop_bgr: np.ndarray,
         local_ocr_boxes: list[list[float]],
         local_lines: Sequence[LineResult],
-    ) -> tuple[str, int]:
+    ) -> tuple[str, int, set[int]]:
         ch, cw = table_crop_bgr.shape[:2]
         if ch < 8 or cw < 8 or not local_lines:
-            return "", 0
+            return "", 0, set()
 
         ratio = float(_TABLE_MAX_LEN) / float(max(ch, cw))
         rw = max(1, int(cw * ratio))
@@ -502,9 +602,11 @@ class LayoutTableFormatter:
         inp = padded.transpose((2, 0, 1))[None, ...].astype(np.float32, copy=False)
 
         with self._lock:
+            if self._table_sess is None:
+                self._ensure_loaded_locked()
             sess = self._table_sess
             if sess is None:
-                return "", 0
+                return "", 0, set()
             bbox_preds, struct_probs = sess.run(self._table_outs, {self._table_in: inp})
             chars = self._table_chars
 
@@ -526,31 +628,47 @@ class LayoutTableFormatter:
                 bbox = bbox_preds[0, step_idx].copy()
                 bbox[0::2] *= inv_scale
                 bbox[1::2] *= inv_scale
-                if not np.all(bbox == 0):
-                    raw_bboxes.append(bbox)
+                raw_bboxes.append(bbox)
 
-        if len(raw_bboxes) < 2:
-            return "", len(raw_bboxes)
+        valid_count = sum(1 for b in raw_bboxes if not np.all(b == 0))
+        if len(raw_bboxes) < 2 or valid_count < 2:
+            return "", valid_count, set()
 
         cell_bboxes = np.stack(raw_bboxes, axis=0)
-        html = _match_cells_and_build_html(tokens, cell_bboxes, local_ocr_boxes, local_lines)
-        return html_table_to_markdown(html)
+        html_str, matched_local = _match_cells_with_indices(
+            tokens, cell_bboxes, local_ocr_boxes, local_lines
+        )
+        md_table, n_cells = html_table_to_markdown(html_str)
+        return md_table, n_cells, matched_local
+
+    def _infer_table_markdown(
+        self,
+        table_crop_bgr: np.ndarray,
+        local_ocr_boxes: list[list[float]],
+        local_lines: Sequence[LineResult],
+    ) -> tuple[str, int]:
+        md_table, n_cells, _ = self._infer_table_markdown_with_matches(
+            table_crop_bgr, local_ocr_boxes, local_lines
+        )
+        return md_table, n_cells
 
     def format_page(self, bgr_img: np.ndarray, lines: Sequence[LineResult]) -> str:
         """Format a single upright page into Markdown with detected headings and pipe tables."""
         if not lines:
             return ""
 
+        work_bgr = maybe_invert_dark_mode(bgr_img)
         self.ensure_loaded()
-        layout_regions = self._detect_layout(bgr_img)
+        layout_regions = self._detect_layout(work_bgr)
         table_boxes = [box for box, _sc, lbl in layout_regions if lbl == "table"]
         title_boxes = [box for box, _sc, lbl in layout_regions if lbl == "title"]
 
         line_boxes = [_line_xyxy(line) for line in lines]
-        h, w = bgr_img.shape[:2]
+        h, w = work_bgr.shape[:2]
 
         # Fallback to whole page if layout missed an explicit bordered table
-        if not table_boxes and _has_explicit_table_grid(bgr_img):
+        used_grid_fallback = False
+        if not table_boxes and _has_explicit_table_grid(work_bgr):
             # Bounding box spanning detected lines with small margin, or whole image
             x1 = max(0.0, min(b[0] for b in line_boxes) - 16.0)
             y1 = max(0.0, min(b[1] for b in line_boxes) - 16.0)
@@ -558,6 +676,7 @@ class LayoutTableFormatter:
             y2 = min(float(h), max(b[3] for b in line_boxes) + 16.0)
             if (x2 - x1) >= 32.0 and (y2 - y1) >= 32.0:
                 table_boxes = [[x1, y1, x2, y2]]
+                used_grid_fallback = True
 
         consumed_indices: set[int] = set()
         blocks: list[tuple[float, str, str]] = []
@@ -576,7 +695,7 @@ class LayoutTableFormatter:
             if len(member_indices) < 2:
                 continue
 
-            crop = np.ascontiguousarray(bgr_img[ty1:ty2, tx1:tx2])
+            crop = np.ascontiguousarray(work_bgr[ty1:ty2, tx1:tx2])
             local_boxes = [
                 [
                     line_boxes[i][0] - tx1,
@@ -587,9 +706,14 @@ class LayoutTableFormatter:
                 for i in member_indices
             ]
             local_lines = [lines[i] for i in member_indices]
-            md_table, n_cells = self._infer_table_markdown(crop, local_boxes, local_lines)
+            md_table, n_cells, matched_local = self._infer_table_markdown_with_matches(
+                crop, local_boxes, local_lines
+            )
             if md_table and n_cells >= 2:
-                consumed_indices.update(member_indices)
+                if used_grid_fallback:
+                    consumed_indices.update(member_indices[loc_i] for loc_i in matched_local)
+                else:
+                    consumed_indices.update(member_indices)
                 blocks.append((float(ty1), "table", md_table))
 
         remaining_lines = [line for idx, line in enumerate(lines) if idx not in consumed_indices]

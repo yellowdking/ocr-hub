@@ -71,7 +71,7 @@ class OcrResponse(BaseModel):
         return data
 
 
-class OcrJsonRequest(BaseModel):
+class _OcrJsonBase(BaseModel):
     image: str | None = None
     image_base64: str | None = None
     file: str | None = None
@@ -91,13 +91,6 @@ class OcrJsonRequest(BaseModel):
     z_footer: str | list[float] | None = None
     mirror: bool | None = None
 
-    @model_validator(mode="after")
-    def _ensure_image_payload(self) -> OcrJsonRequest:
-        for candidate in (self.image, self.image_base64, self.file, self.data, self.base64):
-            if isinstance(candidate, str) and candidate.strip():
-                return self
-        raise ValueError("缺少图像字段（支持 image / image_base64 / file / data）")
-
     @property
     def resolved_image(self) -> str:
         for candidate in (self.image, self.image_base64, self.file, self.data, self.base64):
@@ -106,16 +99,32 @@ class OcrJsonRequest(BaseModel):
         return ""
 
 
-class BatchJsonItem(OcrJsonRequest):
+class OcrJsonRequest(_OcrJsonBase):
+    @model_validator(mode="after")
+    def _ensure_image_payload(self) -> OcrJsonRequest:
+        for candidate in (self.image, self.image_base64, self.file, self.data, self.base64):
+            if isinstance(candidate, str) and candidate.strip():
+                return self
+        raise ValueError("缺少图像字段（支持 image / image_base64 / file / data）")
+
+
+class BatchJsonItem(_OcrJsonBase):
     filename: str | None = None
 
 
 class BatchJsonRequest(BaseModel):
-    items: list[BatchJsonItem]
+    items: list[BatchJsonItem] = Field(..., max_length=64)
     model: ModelTier | None = None
     sort: bool = True
     preprocess: bool = True
     min_score: float = Field(default=0.5, ge=0.0, le=1.0)
+    include_markdown: bool | None = None
+    pages: str | None = None
+    page_map: str | None = None
+    z_main: str | list[float] | None = None
+    z_header: str | list[float] | None = None
+    z_footer: str | list[float] | None = None
+    mirror: bool | None = None
 
 
 class BatchItemResult(BaseModel):
@@ -180,7 +189,7 @@ class HealthResponse(BaseModel):
 
 class ChatCompletionRequest(BaseModel):
     model: str | None = None
-    messages: list[dict[str, Any]]
+    messages: list[dict[str, Any]] = Field(..., max_length=64)
     stream: bool = False
     temperature: float | None = None
     max_tokens: int | None = None

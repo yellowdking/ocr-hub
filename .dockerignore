@@ -2,6 +2,7 @@
 .github
 .venv
 venv
+ENV
 __pycache__
 **/__pycache__
 *.py[cod]
@@ -17,4 +18,8 @@ build
 **/*.egg-info
 .env
 .env.*
+.api_key
+*.tmp
+*.onnx
+models/
 tests

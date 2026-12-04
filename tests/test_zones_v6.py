@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from io import BytesIO
 
 import pypdfium2 as pdfium
+import pytest
 import uvicorn
 from conftest import find_cjk_font_path, load_test_font
 from fastapi.testclient import TestClient
@@ -18,15 +19,18 @@ from ocr_hub import OcrClient, __version__
 from ocr_hub.app import create_app
 from ocr_hub.config import Settings
 from ocr_hub.manager import OcrManager
+from ocr_hub.preprocess import InvalidImageError
 from ocr_hub.schemas import LineResult
 from ocr_hub.zones import (
     PageZoneExtract,
+    ZonesRequestConfig,
     assemble_zones_payload,
     deduplicate_headers,
     filter_footers,
     is_bare_page_number,
     parse_page_spec,
     parse_zone_box,
+    transform_pdf_rect_to_upright_px,
 )
 
 
@@ -83,7 +87,7 @@ def _build_positioned_vector_pdf(
 
 
 def test_version_and_models_capabilities() -> None:
-    assert __version__ == "0.6.0"
+    assert __version__ == "0.7.0"
     settings = Settings(allow_anonymous=True)
     app = create_app(settings=settings)
     with TestClient(app) as client:
@@ -432,18 +436,19 @@ def test_ohp_v1_signed_zones_query_end_to_end_sdk() -> None:
     cfg = Settings()  # auth_mode == "builtin" (strict OHP-v1)
     app = create_app(settings=cfg)
 
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
 
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
-    thread = threading.Thread(target=server.run, daemon=True)
+    thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
     thread.start()
     try:
-        for _ in range(50):
+        for _ in range(100):
             if server.started:
                 break
             time.sleep(0.05)
+        assert server.started, "uvicorn test server failed to start"
 
         sdk = OcrClient("127.0.0.1", port)
         ping_res = sdk.ping()
@@ -476,6 +481,7 @@ def test_ohp_v1_signed_zones_query_end_to_end_sdk() -> None:
     finally:
         server.should_exit = True
         thread.join(timeout=5)
+        sock.close()
 
 
 def test_scanned_pdf_zones_with_whole_page_auto_orient(shared_real_manager: OcrManager) -> None:
@@ -599,3 +605,62 @@ def test_all_landscape_mirror_vs_portrait_foldout_and_empty_z_main_markdown() ->
         )
         assert r_empty_md.status_code == 200
         assert r_empty_md.text == ""
+
+
+def test_zones_hardening_unicode_digits_page_map_drift_roman_headers_and_stitching() -> None:
+    # 1. Unicode superscripts, deeply nested JSON, and cumulative >5000 pages raise InvalidImageError (HTTP 400)
+    for bad_pages in ("²", "1-²", "1-3000,3001-6000"):
+        with pytest.raises(InvalidImageError):
+            parse_page_spec(bad_pages)
+
+    with pytest.raises(InvalidImageError):
+        parse_zone_box("[" * 3000)
+
+    pdf_1p = _build_positioned_vector_pdf([((600, 800), 0, [(80, 400, "Hello")])])
+    with TestClient(create_app(settings=Settings(allow_anonymous=True))) as client:
+        assert client.post("/v1/ocr?pages=%C2%B2", content=pdf_1p).status_code == 400
+
+    # 2. page_map pairs before clamping out-of-range pages (no drift!)
+    plan = ZonesRequestConfig(pages="1,5,3", page_map="101,105,103").resolve_pdf_page_plan(
+        total_pages=4,
+        max_pdf_pages=20,
+    )
+    assert plan == [(0, 101), (2, 103)]
+
+    # 3. Canonical case-homogeneous Roman numerals preserve real technical/word headers
+    for hdr in ("LLM", "LCD", "DVD", "ML", "CLI", "VIM", "Civil", "Civic", "Vivid"):
+        assert is_bare_page_number(hdr) is False, hdr
+    for roman in ("i", "iv", "xii", "XLII", "xcix", "- xiv -"):
+        assert is_bare_page_number(roman) is True, roman
+    assert deduplicate_headers([(1, "LLM"), (2, "LLM"), (3, "CLI")]) == [("P1-2", "LLM"), ("P3", "CLI")]
+
+    # 4. Wide bottom headings and ellipsis "…" do NOT false-stitch across pages
+    extracts = [
+        PageZoneExtract(
+            page_orig=1,
+            main_text="第一段正文内容足够长以建立宽度基线。\n3.4 流量控制与拥塞避免机制详细分析",
+            main_zone_width=400,
+        ),
+        PageZoneExtract(
+            page_orig=2,
+            main_text="本节介绍滑动窗口协议…",
+            main_zone_width=400,
+        ),
+        PageZoneExtract(
+            page_orig=3,
+            main_text="后续说明继续展开。",
+            main_zone_width=400,
+        ),
+    ]
+    stitched = assemble_zones_payload(extracts)["main"]["text"]
+    assert "3.4 流量控制与拥塞避免机制详细分析\n\n本节介绍滑动窗口协议…\n\n后续说明继续展开。" in stitched
+
+    # 5. Reversed PDF CropBox normalizes cleanly in transform_pdf_rect_to_upright_px
+    x1, y1, x2, y2, pw, ph = transform_pdf_rect_to_upright_px(
+        (100.0, 200.0, 300.0, 400.0),
+        (600.0, 800.0, 0.0, 0.0),
+        rotation_deg=0,
+        scale=1.0,
+    )
+    assert (pw, ph) == (600, 800)
+    assert x1 == 100.0 and x2 == 300.0 and y1 == 400.0 and y2 == 600.0
